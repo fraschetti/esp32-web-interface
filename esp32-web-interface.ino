@@ -216,6 +216,76 @@ String formatBytes(uint64_t bytes){
   }
 }
 
+// CACHE VERSIONING
+// data/.cache-version holds "<build_epoch>_vN". build_epoch is written fresh by
+// scripts/generate_cache_version.py before every build (never hand-edited or
+// tracked in git); N is a mutation counter this firmware increments whenever a
+// file is uploaded/deleted/created through /edit, so a runtime file replacement
+// busts caches too, not just a fresh flash. index.html carries this value on
+// every local asset's "?v=" query string (see handleFileRead()'s index.html
+// special case below), which is what lets the server tell browsers to cache
+// these aggressively without risking stale content after a file changes.
+const char* CACHE_VERSION_PATH = "/.cache-version";
+const char* CACHE_VERSION_PLACEHOLDER = "__CACHE_VERSION__";
+
+// Format is "<digits>_v<digits>" -- checks the whole shape, not just "is it present",
+// since SPIFFS writes aren't atomic and a power loss mid-write to this file could
+// leave it non-empty but truncated/garbled rather than cleanly missing.
+bool isValidCacheVersion(const String& v){
+  int sep = v.indexOf("_v");
+  if(sep <= 0) return false;
+  String epochPart = v.substring(0, sep);
+  String counterPart = v.substring(sep + 2);
+  if(counterPart.length() == 0) return false;
+  for(unsigned int i = 0; i < epochPart.length(); i++)
+    if(!isDigit(epochPart[i])) return false;
+  for(unsigned int i = 0; i < counterPart.length(); i++)
+    if(!isDigit(counterPart[i])) return false;
+  return true;
+}
+
+String readCacheVersion(){
+  File f = SPIFFS.open(CACHE_VERSION_PATH, "r");
+  String v = f ? f.readString() : String();
+  if(f) f.close();
+  v.trim();
+  // Missing, empty, or malformed (partial write, corruption, etc.) all mean our
+  // own versioning is broken -- a fixed fallback like "0_v0" would be worse than
+  // no caching at all, since every request would resolve to the same value and
+  // get cached forever (immutable, 1-year max-age), silently locking in stale
+  // content across any real changes that happen while it's broken. millis()
+  // changes on every call, so this instead makes every request effectively
+  // uncacheable until the file is restored -- degrading back to today's "no
+  // caching" baseline rather than to something actively wrong.
+  if(!isValidCacheVersion(v)) return "nocache-" + String(millis());
+  return v;
+}
+
+void bumpCacheVersion(){
+  String current = readCacheVersion();
+  String epochPart;
+  long n;
+  if(isValidCacheVersion(current)){
+    int sep = current.indexOf("_v");
+    epochPart = current.substring(0, sep);
+    n = current.substring(sep + 2).toInt();
+  } else {
+    // current is one of readCacheVersion()'s own "nocache-<millis>" fallbacks
+    // (or otherwise unparseable) -- start a fresh, well-formed lineage instead
+    // of appending "_v1" onto text that would never pass validation, which
+    // would leave versioning permanently stuck in the degraded no-caching state
+    // even after a successful write.
+    epochPart = String(millis());
+    n = 0;
+  }
+  n++;
+  File f = SPIFFS.open(CACHE_VERSION_PATH, "w");
+  if(f){
+    f.print(epochPart + "_v" + String(n));
+    f.close();
+  }
+}
+
 String getContentType(String filename){
   if(server.hasArg("download")) return "application/octet-stream";
   else if(filename.endsWith(".bin")) return "application/octet-stream";
@@ -237,11 +307,43 @@ String getContentType(String filename){
 bool handleFileRead(String path){
   //DBG_OUTPUT_PORT.println("handleFileRead: " + path);
   if(path.endsWith("/")) path += "index.html";
+  String filename = path.substring(path.lastIndexOf('/') + 1);
   String contentType = getContentType(path);
+
+  // index.html carries a __CACHE_VERSION__ placeholder in its asset URLs rather
+  // than a value baked in at build time, since files can also change at runtime
+  // via /edit -- so it's never raw-streamed, always read and substituted fresh.
+  // Loaded whole rather than streamed line-by-line (contrast esp8266-web-interface,
+  // which streams this specifically to avoid one ~20KB+ heap allocation on its
+  // much smaller, more fragmentation-prone heap): ESP32 has enough headroom that
+  // the simpler approach is worth it here, and it sidesteps a footgun the
+  // streamed version has for free -- it'd silently stop finding the placeholder
+  // if it were ever split across a line break, since that version only searches
+  // one line at a time.
+  if(filename == "index.html"){
+    File file = SPIFFS.open(path, "r");
+    if(!file) return false;
+    String html = file.readString();
+    file.close();
+    html.replace(CACHE_VERSION_PLACEHOLDER, readCacheVersion());
+    server.send(200, contentType, html);
+    return true;
+  }
+
   String pathWithGz = path + ".gz";
   if(SPIFFS.exists(pathWithGz) || SPIFFS.exists(path)){
     if(SPIFFS.exists(pathWithGz))
       path += ".gz";
+    // The presence of a "v" argument means this request came from a
+    // ?v=<cache version> URL, which only ever changes when the file's
+    // content does -- safe to cache aggressively. .cache-version itself is the
+    // one specific exception: it's the mutable source of truth this whole
+    // scheme reads from, so it must always be treated as fresh, never handed
+    // a long-lived cache header. Scoped to that exact filename, not dotfiles
+    // in general -- any other file, dotfile or not, still gets the standard
+    // caching/cache-busting treatment above.
+    if(server.hasArg("v") && filename != ".cache-version")
+      server.sendHeader("Cache-Control", "public, max-age=31536000, immutable");
     File file = SPIFFS.open(path, "r");
     size_t sent = server.streamFile(file, contentType);
     file.close();
@@ -278,8 +380,10 @@ void handleFileUpload(){
     if(fsUploadFile)
       fsUploadFile.write(upload.buf, upload.currentSize);
   } else if(upload.status == UPLOAD_FILE_END){
-    if(fsUploadFile)
+    if(fsUploadFile){
       fsUploadFile.close();
+      bumpCacheVersion();
+    }
     //DBG_OUTPUT_PORT.print("handleFileUpload Size: "); DBG_OUTPUT_PORT.println(upload.totalSize);
   } else if(upload.status == UPLOAD_FILE_ABORTED){
     // Client disconnected mid-upload -- without this, fsUploadFile stays open
@@ -298,6 +402,7 @@ void handleFileDelete(){
   if(!SPIFFS.exists(path))
     return server.send(404, "text/plain", "FileNotFound");
   SPIFFS.remove(path);
+  bumpCacheVersion();
   server.send(200, "text/plain", "");
   path = String();
 }
@@ -316,6 +421,7 @@ void handleFileCreate(){
     file.close();
   else
     return server.send(500, "text/plain", "CREATE FAILED");
+  bumpCacheVersion();
   server.send(200, "text/plain", "");
   path = String();
 }
