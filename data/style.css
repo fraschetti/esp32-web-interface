@@ -19,7 +19,6 @@
  */
 
 * {
-    transition: 0.5s;
     -ms-overflow-style: none;
     scrollbar-width: none;
 }
@@ -59,6 +58,12 @@ html, body {
     margin:0;
     padding:0;
     height: 100%;
+    overflow-anchor: none;
+}
+
+#content-wrapper.ui-edit-mode {
+    opacity: 0.65;
+    filter: grayscale(0.2);
 }
 
 
@@ -170,6 +175,7 @@ html, body {
     right: 0;
     bottom: 0;
     left: 180px;
+    transition: opacity 0.2s ease, filter 0.2s ease;
 }
 
 #content-wrapper-inner {
@@ -242,6 +248,12 @@ button:hover, input[type=file]:hover, input[type=button]:hover {
 .buttonimg {
     padding: 0 10px 0 10px;
     width: 20px;
+    aspect-ratio: 1 / 1;
+}
+
+.navimg {
+    width: 20px;
+    aspect-ratio: 1 / 1;
 }
 
 input[type=file], input[type=button] {
@@ -309,6 +321,10 @@ tr:hover {
     background-color:#FFFFFF;
 }
 
+.tabdiv.is-active {
+    display: flex;
+}
+
 .tablink {
     width: 200px;
     display: flex;
@@ -316,6 +332,10 @@ tr:hover {
     align-items: center;
     line-height: 30px;
     padding: 0px;
+}
+
+.tablink.is-active {
+    background-color: white;
 }
 
 .fullheight {
@@ -513,6 +533,7 @@ tr:hover {
     padding-bottom: 5px;
     margin: 0px;
     margin-left: 10px;
+    margin-top: 20px;
     margin-bottom: 10px;
     text-align: center;
     float: left;
@@ -655,4 +676,8 @@ input:checked + .slider:before {
 
 .communication-error-bar p {
     text-align: center;
+}
+
+.communication-error-bar.is-connecting {
+    background-color: #5bc0de;
 }

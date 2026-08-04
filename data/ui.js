@@ -18,6 +18,16 @@
  *
  */
 
+// Read the cache-busting version off ui.js's own <script> tag (it's always loaded
+// as a plain synchronous script, so document.currentScript is reliable here) and
+// reuse it for chart.min.js, which is loaded dynamically rather than via a static
+// <script> tag in index.html and so can't carry its own baked-in query string.
+var CACHE_VERSION = (function() {
+	if (typeof document === 'undefined' || !document.currentScript) return '';
+	var match = document.currentScript.src.match(/[?&]v=([^&]+)/);
+	return match ? match[1] : '';
+})();
+
 var ui = {
 
     // The API endpoint to query to get firmware release available in Github
@@ -25,12 +35,36 @@ var ui = {
 
   //Handle for auto refresh interval
   autoRefreshHandle: 0,
+  refreshTimer: 0,
+  refreshIntervalMs: 2000,
+  autoRefreshEnabled: false,
+  refreshInFlight: false,
+  editMode: false,
+  editModeTimer: 0,
 
 	// temp variable to store updates from Parameter Database
 	paramUpdates: "",
 
 	// Status of visibility of parameter categories. E.g. Motor, Inverter. true = visible, false = not visible.
 	categoryVisible: {},
+
+	// Keep a stable set of DOM rows so auto-refresh updates the table in place instead of tearing it down every time.
+	tableState: {
+		paramRows: {},
+		spotRows: {},
+		initialized: false,
+		statusInitialized: false,
+		statusCells: {}
+	},
+
+	// Track whether parameter edits have been made locally but not yet flashed to the inverter.
+	unsavedParamChanges: false,
+	parameterWriteQueue: [],
+	parameterWriteInFlight: false,
+	canMappingTabInitialized: false,
+	filesTabInitialized: false,
+	wifiTabInitialized: false,
+	activeTabName: 'dashboard',
 
 	shrinkNavbar: function() {
 		document.getElementById("navbar").style.width = "80px";
@@ -84,29 +118,91 @@ var ui = {
 		}
 	},
 
+	/** @brief inject a <script> tag once, deferring the (often large) file load until it's actually needed */
+	loadScriptOnce: function(src, callback)
+	{
+		var versionedSrc = src + (CACHE_VERSION ? ('?v=' + CACHE_VERSION) : '');
+		var existing = document.querySelector('script[src="' + versionedSrc + '"]');
+		if (existing) {
+			if (existing.dataset.loaded) callback();
+			else existing.addEventListener('load', callback);
+			return;
+		}
+
+		var script = document.createElement('script');
+		script.src = versionedSrc;
+		script.onload = function() {
+			script.dataset.loaded = 'true';
+			callback();
+		};
+		document.head.appendChild(script);
+	},
+
+	initLazyTabContent: function(pageName)
+	{
+		if (pageName == "plot" && !plot.chartInitialized) {
+			plot.chartInitialized = true;
+			ui.loadScriptOnce('chart.min.js', function() {
+				plot.generateChart();
+			});
+		}
+
+		if (pageName == "canmapping" && !ui.canMappingTabInitialized) {
+			ui.canMappingTabInitialized = true;
+			setTimeout(function() {
+				ui.populateSpotValueDropDown();
+				ui.populateExistingCanMappingTable();
+			}, 0);
+		}
+
+		if (pageName == "files" && !ui.filesTabInitialized) {
+			ui.filesTabInitialized = true;
+			setTimeout(function() {
+				ui.populateFileList();
+			}, 0);
+		}
+
+		if (pageName == "wifi" && !ui.wifiTabInitialized) {
+			ui.wifiTabInitialized = true;
+			setTimeout(function() {
+				wifi.populateWiFiTab();
+			}, 0);
+		}
+	},
+
 	/** @brief switch to a different page tab */
 	openPage: function(pageName, elmnt, color)
 	{
-		// hide all tabs
-	    var i, tabdiv, tablinks;
-	    tabdiv = document.getElementsByClassName("tabdiv");
-	    for (i = 0; i < tabdiv.length; i++) {
-	        tabdiv[i].style.display = "none";
-	    }
+		var i, tabdiv, tablinks;
+		tabdiv = document.getElementsByClassName("tabdiv");
+		for (i = 0; i < tabdiv.length; i++) {
+			tabdiv[i].classList.remove("is-active");
+		}
 
-	    // un-highlight all tabs
-	    tablinks = document.getElementsByClassName("tablink");
-	    for (i = 0; i < tablinks.length; i++) {
-	        tablinks[i].style.backgroundColor = "";
-	    }
+		tablinks = document.getElementsByClassName("tablink");
+		for (i = 0; i < tablinks.length; i++) {
+			tablinks[i].classList.remove("is-active");
+			tablinks[i].style.backgroundColor = "";
+		}
 
-	    // show selected tab
-	    document.getElementById(pageName).style.display = "flex";
-	    elmnt.style.backgroundColor = color;
+		var selectedTab = document.getElementById(pageName);
+		if (selectedTab) {
+			selectedTab.classList.add("is-active");
+		}
+		ui.activeTabName = pageName;
+		if (elmnt) {
+			elmnt.classList.add("is-active");
+			elmnt.style.backgroundColor = color;
+		}
 
-	    // Right menu has nothing in it for spot values, so hide it
-	    var mainRights = document.getElementsByClassName("main-right");
-	    if ( pageName == "spotvalues" ) {
+		if (window.location.hash !== '#' + pageName) {
+			window.location.hash = pageName;
+		}
+
+		ui.initLazyTabContent(pageName);
+
+		var mainRights = document.getElementsByClassName("main-right");
+		if ( pageName == "spotvalues" ) {
 			for ( i = 0; i < mainRights.length; i++ ) {
 				mainRights[i].style.display = "none";
 			}
@@ -131,24 +227,78 @@ var ui = {
 			}
 		});
 
-		ui.updateTables();
-		plot.generateChart();
-		ui.parameterDatabaseCheckForUpdates();
-		ui.populateSpotValueDropDown();
-		ui.populateExistingCanMappingTable();
-		wifi.populateWiFiTab();
-		ui.populateFileList();
-		ui.refreshStatusBox();
-		ui.refreshMessagesBox();
-		ui.setAutoReload(true);
+		// Enter/exit edit mode immediately on real focus events, instead of only finding
+		// out on the next refresh cycle (or the checkEditModeTimeout() polling fallback,
+		// which still runs as a safety net -- e.g. if a table diff replaces a focused
+		// field's DOM node without a clean blur firing first).
+		var paramsTable = document.getElementById('params');
+		paramsTable.addEventListener('focusin', function(event) {
+			if (event.target.tagName === 'INPUT' || event.target.tagName === 'SELECT') {
+				ui.setEditMode(true);
+			}
+		});
+		paramsTable.addEventListener('focusout', function(event) {
+			if (event.target.tagName === 'INPUT' || event.target.tagName === 'SELECT') {
+				ui.setEditMode(false);
+			}
+		});
+
+		setTimeout(function() {
+			// Build a name -> tablink lookup from the actual markup instead of constructing
+			// a CSS selector out of the URL hash -- a hash containing quote/bracket characters
+			// could produce an invalid selector and throw, aborting all the initialization below.
+			var tablinks = document.getElementsByClassName('tablink');
+			var tabElementByName = {};
+			for (var i = 0; i < tablinks.length; i++) {
+				var onclick = tablinks[i].getAttribute('onclick');
+				var match = onclick && onclick.match(/openPage\('([^']+)'/);
+				if (match) {
+					tabElementByName[match[1]] = tablinks[i];
+				}
+			}
+
+			var initialTab = window.location.hash ? window.location.hash.substring(1) : 'dashboard';
+			if (!(initialTab in tabElementByName)) {
+				initialTab = 'dashboard';
+			}
+
+			ui.openPage(initialTab, tabElementByName[initialTab], 'white');
+			ui.refresh();
+			ui.refreshParamSaveButtonState();
+			ui.refreshStatusBox();
+			ui.refreshMessagesBox();
+			ui.setAutoReload(true);
+			setTimeout(function() {
+				ui.parameterDatabaseCheckForUpdates();
+			}, 250);
+		}, 0);
 	},
 
-	/** @brief automatically update data on the UI */
+	/** @brief automatically update data on the UI
+	 * Runs on every tab, not just the ones that display parameter/spot-value data --
+	 * the background query and the "Connecting..."/communication-error banner it drives
+	 * are universal, so a tab like Files or WiFi Settings still reports a real comms
+	 * problem even though it has nothing on screen that depends on the fetched data. */
 	refresh: function()
 	{
-		ui.updateTables();
-		ui.refreshStatusBox();
-		ui.refreshMessagesBox();
+		if (ui.refreshInFlight || ui.editMode) return;
+		ui.refreshInFlight = true;
+
+		var finishRefresh = function()
+		{
+			ui.refreshStatusBox();
+			if (ui.activeTabName === 'dashboard') {
+				ui.refreshMessagesBox();
+			}
+			ui.refreshInFlight = false;
+			if (ui.autoRefreshEnabled && !ui.editMode)
+			{
+				clearTimeout(ui.refreshTimer);
+				ui.refreshTimer = setTimeout(ui.refresh, ui.refreshIntervalMs);
+			}
+		};
+
+		ui.updateTables(finishRefresh);
 	},
 
 	/** @brief send arbitrary command to inverter and print result
@@ -162,31 +312,52 @@ var ui = {
 	},
 
 	/** @brief generates parameter and spotvalue tables */
-	updateTables: function()
+	updateTables: function(replyFunc)
 	{
 		var tableParam = document.getElementById("params");
+		var tableSpot = document.getElementById("spotValues");
 
 		// Don't run if any one of the param boxes are highlighted (i.e. don't clobber what the user is typing)
 		var paramFields = tableParam.querySelectorAll('input, select');
+		var activeField = null;
 		for ( var i = 0; i < paramFields.length; i++ )
 		{
 			if ( paramFields[i] === document.activeElement )
 			{
-				return;
+				activeField = paramFields[i];
+				break;
 			}
 		}
+		if (activeField)
+		{
+			ui.setEditMode(true);
+			ui.refreshInFlight = false;
+			return;
+		}
+		ui.setEditMode(false);
 
-		document.getElementById("spinner-div").style.visibility = "visible";
+		if (!ui.tableState.initialized)
+		{
+			document.getElementById("spinner-div").style.visibility = "visible";
+			ui.showConnectingBar();
+		}
 
 		inverter.getParamList(function(values)
 		{
-
-			var tableSpot = document.getElementById("spotValues");
 			var lastCategory = "";
 			var params = {};
+			var currentParamNames = {};
+			var currentSpotNames = {};
+			var isInitialRender = !ui.tableState.initialized;
 
-			while (tableParam.rows.length > 1) tableParam.deleteRow(1);
-			while (tableSpot.rows.length > 1) tableSpot.deleteRow(1);
+			if (isInitialRender)
+			{
+				while (tableParam.rows.length > 1) tableParam.deleteRow(1);
+				while (tableSpot.rows.length > 1) tableSpot.deleteRow(1);
+				ui.tableState.paramRows = {};
+				ui.tableState.spotRows = {};
+				ui.tableState.initialized = true;
+			}
 
 			for (var name in values)
 			{
@@ -214,8 +385,7 @@ var ui = {
 					if ( !(param.category in ui.categoryVisible) )
 						ui.categoryVisible[param.category] = true;
 
-                    // If we're starting a new category, insert the category header row.
-					if (param.category != lastCategory)
+					if (param.category != lastCategory && isInitialRender)
 					{
 						var icon = ui.categoryVisible[param.category] ? '-' : '+';
 						ui.addRow(tableParam, [ '<BUTTON onclick="ui.toggleVisibility(\'' +
@@ -233,7 +403,7 @@ var ui = {
 
 						    for (var idx in param.enums)
 						    {
-	     						valInput += '<OPTION value="' + idx + '"';
+	      						valInput += '<OPTION value="' + idx + '"';
 							    if (idx == param.value)
 								    valInput += " selected";
 							    valInput += '>' + param.enums[idx] + '</OPTION>';
@@ -242,12 +412,12 @@ var ui = {
 						else
 						{
 	 						valInput = "<ul>";
-	 						for (var key in param.enums)
-	 						{
-	 							if (param.value & key)
-	 								valInput += "<li>" + param.enums[key];
-	 						}
-	 						valInput += "</ul>";
+							for (var key in param.enums)
+							{
+								if (param.value & key)
+									valInput += "<li>" + param.enums[key];
+							}
+							valInput += "</ul>";
 						}
 						unit = "";
 					}
@@ -260,30 +430,57 @@ var ui = {
 					if (param.i !== undefined)
 					    index = param.i;
 
-					ui.addRow(tableParam, [ index, nameWithTooltip, valInput, unit, param.minimum, param.maximum, param.default ], ui.categoryVisible[param.category]);
+					var row = ui.tableState.paramRows[name];
+					if (!row)
+					{
+						row = tableParam.insertRow(-1);
+						row._cellContent = [];
+						ui.tableState.paramRows[name] = row;
+					}
+					currentParamNames[name] = true;
+
+					var content = [ index, nameWithTooltip, valInput, unit, param.minimum, param.maximum, param.default ];
+					var colSpan = tableParam.rows[0].cells.length - content.length + 1;
+					while (row.cells.length > content.length) row.deleteCell(row.cells.length - 1);
+					for (var i = 0; i < content.length; i++)
+					{
+						var cell = row.cells[i];
+						if (!cell)
+						{
+							cell = row.insertCell(-1);
+						}
+						// Compare against what we last wrote rather than reading innerHTML back,
+						// since the browser isn't guaranteed to round-trip the markup byte-for-byte.
+						if (row._cellContent[i] !== content[i])
+							cell.innerHTML = content[i];
+						cell.colSpan = colSpan;
+					}
+					row._cellContent = content;
+					row.style.display = ui.categoryVisible[param.category] ? "" : "none";
 				}
 				else
 				{
 					var checkHtml = '<INPUT type="checkbox" data-name="' + name + '" data-axis="left" /> l';
 					checkHtml += ' <INPUT type="checkbox" data-name="' + name + '" data-axis="right" /> r';
 					var unit = param.unit;
+					var display;
 
 					if (param.enums)
 					{
 						if (param.enums[param.value])
-	 					{
-	 						display = param.enums[param.value];
-	 					}
-	 					else
-	 					{
-	 						var active = [];
-	 						for (var key in param.enums)
 	 						{
-	 							if (param.value & key)
-	 								active.push(param.enums[key]);
+	 							display = param.enums[param.value];
 	 						}
-	 						display = active.join('|');
-	 					}
+						else
+						{
+							var active = [];
+							for (var key in param.enums)
+							{
+								if (param.value & key)
+									active.push(param.enums[key]);
+							}
+							display = active.join('|');
+						}
 						unit = "";
 					}
 					else
@@ -291,12 +488,59 @@ var ui = {
 						display = param.value;
 					}
 
-					ui.addRow(tableSpot, [ nameWithTooltip, display, unit ], true);
+					var row = ui.tableState.spotRows[name];
+					if (!row)
+					{
+						row = tableSpot.insertRow(-1);
+						row._cellContent = [];
+						ui.tableState.spotRows[name] = row;
+					}
+					currentSpotNames[name] = true;
+
+					var content = [ nameWithTooltip, display, unit ];
+					var colSpan = tableSpot.rows[0].cells.length - content.length + 1;
+					while (row.cells.length > content.length) row.deleteCell(row.cells.length - 1);
+					for (var i = 0; i < content.length; i++)
+					{
+						var cell = row.cells[i];
+						if (!cell)
+						{
+							cell = row.insertCell(-1);
+						}
+						if (row._cellContent[i] !== content[i])
+							cell.innerHTML = content[i];
+						cell.colSpan = colSpan;
+					}
+					row._cellContent = content;
+					row.style.display = "";
 				}
 			}
-      ui.populateVersion();
+
+			for (var name in ui.tableState.paramRows)
+			{
+				if (!currentParamNames[name])
+				{
+					var obsoleteRow = ui.tableState.paramRows[name];
+					obsoleteRow.parentNode.removeChild(obsoleteRow);
+					delete ui.tableState.paramRows[name];
+				}
+			}
+
+			for (var name in ui.tableState.spotRows)
+			{
+				if (!currentSpotNames[name])
+				{
+					var obsoleteRow = ui.tableState.spotRows[name];
+					obsoleteRow.parentNode.removeChild(obsoleteRow);
+					delete ui.tableState.spotRows[name];
+				}
+			}
+
+			ui.populateVersion();
 			document.getElementById("paramDownload").href = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(params, null, 2));
 			document.getElementById("spinner-div").style.visibility = "hidden";
+			ui.refreshParamSaveButtonState();
+			if (replyFunc) replyFunc(values);
 		});
 	},
 
@@ -354,29 +598,85 @@ var ui = {
 		}
 	},
 
-	/** @brief If beta features are visible, hide them. If hidden, show them. */
+	/** @brief turn the periodic background refresh on/off. */
 	setAutoReload: function(enable)	{
       var autoReloadCheckbox = document.getElementById('auto-reload-checkbox');
 
-      // run the poll function every 2 seconds
+      ui.autoRefreshEnabled = enable;
+      clearTimeout(ui.refreshTimer);
       if (enable) {
         autoReloadCheckbox.checked = true;
-        ui.autoRefreshHandle = setInterval(ui.refresh, 3000);
+        ui.refresh();
       }
       else {
         autoReloadCheckbox.checked = false;
-        clearInterval(ui.autoRefreshHandle);
+        ui.refreshInFlight = false;
       }
+	},
+
+	setEditMode: function(enabled) {
+		ui.editMode = enabled;
+		var contentWrapper = document.getElementById('content-wrapper');
+		if (!contentWrapper) return;
+		if (enabled) {
+			contentWrapper.classList.add('ui-edit-mode');
+			clearTimeout(ui.editModeTimer);
+			ui.editModeTimer = setTimeout(ui.checkEditModeTimeout, 1500);
+		} else {
+			contentWrapper.classList.remove('ui-edit-mode');
+			clearTimeout(ui.editModeTimer);
+			if (ui.autoRefreshEnabled)
+			{
+				clearTimeout(ui.refreshTimer);
+				ui.refreshTimer = setTimeout(ui.refresh, ui.refreshIntervalMs);
+			}
+		}
+	},
+
+	/** @brief re-checks focus instead of blindly clearing edit mode, so the "you're editing"
+	 * state (and the paused auto-refresh behind it) doesn't flicker off mid-edit for a field
+	 * that's been focused longer than one timeout window */
+	checkEditModeTimeout: function() {
+		var tableParam = document.getElementById('params');
+		var paramFields = tableParam.querySelectorAll('input, select');
+		var stillEditing = false;
+		for (var i = 0; i < paramFields.length; i++) {
+			if (paramFields[i] === document.activeElement) {
+				stillEditing = true;
+				break;
+			}
+		}
+
+		if (stillEditing) {
+			ui.editModeTimer = setTimeout(ui.checkEditModeTimeout, 1500);
+		} else {
+			ui.setEditMode(false);
+		}
+	},
+
+	/** @brief Show a neutral "still connecting" state in the notification bar -- used only
+	 * while waiting on the very first response from the inverter, before we know whether
+	 * there's actually a problem. */
+	showConnectingBar: function() {
+		var bar = document.getElementById('communication-error-bar');
+		bar.classList.add('is-connecting');
+		bar.querySelector('p').textContent = 'Connecting...';
+		bar.style.display = 'block';
 	},
 
 	/** @brief Show notification bar */
 	showCommunicationErrorBar: function() {
-		document.getElementById('communication-error-bar').style.display = 'block';
+		var bar = document.getElementById('communication-error-bar');
+		bar.classList.remove('is-connecting');
+		bar.querySelector('p').textContent = 'Communication problem between ESP and STM';
+		bar.style.display = 'block';
 	},
 
 	/** @brief Hide notification bar */
 	hideCommunicationErrorBar: function() {
-		document.getElementById('communication-error-bar').style.display = 'none';
+		var bar = document.getElementById('communication-error-bar');
+		bar.classList.remove('is-connecting');
+		bar.style.display = 'none';
 	},
 
 	/**
@@ -392,68 +692,68 @@ var ui = {
 		var status = paramsCache.get('status');
 
 		if ( status == null ){
+			// Once a fetch has actually failed, stop showing the static loading
+			// spinner baked into the markup -- the communication-error bar already
+			// covers this, and a perpetually-spinning gif is misleading once we
+			// know the request failed rather than still being in flight. If we've
+			// already shown real data before, leave it in place rather than
+			// wiping it out over what might just be one dropped poll.
+			if ( paramsCache.failedFetchCount > 0 && !ui.tableState.statusInitialized )
+			{
+				statusDiv.innerHTML = '<p>No data from inverter</p>';
+			}
 			return;
 		}
 
-		var lasterr = paramsCache.get('lasterr');
-		var udc = paramsCache.get('udc');
-		var tmphs = paramsCache.get('tmphs');
-		var opmode = paramsCache.get('opmode');
+		var values = {
+			status: status,
+			opmode: paramsCache.get('opmode'),
+			lasterr: paramsCache.get('lasterr'),
+			udc: paramsCache.get('udc'),
+			tmphs: paramsCache.get('tmphs')
+		};
 
-		statusDiv.innerHTML = "";
+		if (!ui.tableState.statusInitialized)
+		{
+			statusDiv.innerHTML = "";
 
-		var tbl = document.createElement('table');
-		var tbody = document.createElement('tbody');
-		// status
-		var tr = document.createElement('tr');
-		var td = document.createElement('td');
-		td.appendChild(document.createTextNode('Status'));
-		tr.appendChild(td);
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode(status));
-		tr.appendChild(td);
-		tbody.appendChild(tr);
-		// opmode
-		tr = document.createElement('tr');
-	    td = document.createElement('td');
-		td.appendChild(document.createTextNode('Opmode'));
-		tr.appendChild(td);
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode(opmode));
-		tr.appendChild(td);
-		tbody.appendChild(tr);
-		// lasterr
-		tr = document.createElement('tr');
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode('Last error'));
-		tr.appendChild(td);
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode(lasterr));
-		tr.appendChild(td);
-		tbody.appendChild(tr);
-		// udc
-		tr = document.createElement('tr');
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode('Battery voltage (udc)'));
-		tr.appendChild(td);
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode(udc));
-		tr.appendChild(td);
-		tbody.appendChild(tr);
-		// tmphs
-		tr = document.createElement('tr');
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode('Inverter temperature'));
-		tr.appendChild(td);
-		td = document.createElement('td');
-		td.appendChild(document.createTextNode(tmphs));
-		tr.appendChild(td);
-		tbody.appendChild(tr);
+			var rowDefs = [
+				[ 'status', 'Status' ],
+				[ 'opmode', 'Opmode' ],
+				[ 'lasterr', 'Last error' ],
+				[ 'udc', 'Battery voltage (udc)' ],
+				[ 'tmphs', 'Inverter temperature' ]
+			];
 
+			var tbl = document.createElement('table');
+			var tbody = document.createElement('tbody');
+			ui.tableState.statusCells = {};
 
-		tbl.appendChild(tbody);
-		statusDiv.appendChild(tbl);
+			for (var i = 0; i < rowDefs.length; i++)
+			{
+				var tr = document.createElement('tr');
+				var labelTd = document.createElement('td');
+				labelTd.appendChild(document.createTextNode(rowDefs[i][1]));
+				tr.appendChild(labelTd);
+				var valueTd = document.createElement('td');
+				tr.appendChild(valueTd);
+				tbody.appendChild(tr);
+				ui.tableState.statusCells[rowDefs[i][0]] = valueTd;
+			}
 
+			tbl.appendChild(tbody);
+			statusDiv.appendChild(tbl);
+
+			ui.tableState.statusInitialized = true;
+		}
+
+		for (var key in values)
+		{
+			var cell = ui.tableState.statusCells[key];
+			var text = String(values[key]);
+			if (cell.textContent !== text)
+				cell.textContent = text;
+		}
     },
 
     /** @brief execute command entered in the command box on the dashboard */
@@ -612,12 +912,11 @@ var ui = {
 	performHardReset: function()
 	{
 		// disable automatic refresh while we're resetting
-		autoRefresh = false;
+		ui.setAutoReload(false);
 
 		var resetRequest = new XMLHttpRequest();
 		resetRequest.onload = function()
 		{
-			updateTables();
 			modal.hideModal('small');
 			var msg = "<p>Hard reset complete</p>";
 			msg += "<div style=\"display:flex\">";
@@ -626,7 +925,7 @@ var ui = {
 			modal.appendToModal('small', msg);
 			modal.showModal('small');
 			// turn automatic refresh back on
-			autoRefresh = true;
+			ui.setAutoReload(true);
 		};
 		resetRequest.open('GET', '/swd/reset?hard', true);
 		resetRequest.send();
@@ -704,9 +1003,9 @@ var ui = {
     	    <a onclick="ui.installOTAFirmwareUpdate();"><button>
     	        <img class="buttonimg" src="/icon-check-circle.png">Install firmware</button></a>
     	  </form>
-          <div id="ota-release-selected-div" style="display:none;"></div>
-    	  <div id="progress" class="graph" style="display:none;">
-		    <div id="bar" style="width: 0"></div>
+          <div id="ota-release-selected-div"></div>
+    	  <div id="progress" class="graph">
+		    <div id="upload-firmware-bar" style="width: 0"></div>
 		  </div>
     	`;
     	modal.appendToModal('large', form);
@@ -725,7 +1024,7 @@ var ui = {
     	var releaseURL = document.getElementById('ota-release').value;
 
     	// hide the form
-    	var otaUpdateForm = document.getElementById('ota-update-form').display = 'none';
+    	document.getElementById('ota-update-form').style.display = 'none';
 
     	// Display what version we're installing
     	var otaReleaseSelectedDiv = document.getElementById('ota-release-selected-div');
@@ -737,14 +1036,16 @@ var ui = {
     	releaseRequest.onload = function()
     	{
     		var releaseBlob = releaseRequest.response;
-    		console.log(releaseBlob);
     		// build form we will submit to /edit to upload the file blob
     		var editFormData = new FormData();
     		editFormData.append("updatefile", releaseBlob, "stm32.bin");
     		var uploadRequest = new XMLHttpRequest();
-    		uploadRequest.onload = function(response)
+    		uploadRequest.onload = function()
     		{
-    			console.log(response);
+    			// Uploaded successfully -- now actually flash it, same as a
+    			// manually-uploaded file does in uploadFirmwareFile().
+    			otaReleaseSelectedDiv.innerHTML += "<p>Upload complete, installing...</p>";
+    			ui.runUpdateStep(-1, "/stm32.bin");
     		}
     		uploadRequest.open("POST", "/edit");
     		uploadRequest.send(editFormData);
@@ -752,35 +1053,6 @@ var ui = {
     	releaseRequest.open("GET", releaseURL);
     	releaseRequest.send();
     },
-
-    /** @brief uploads file to web server, if bin-file uploaded, starts a firmware upgrade */
-    doOTAUpdate: function()
-	{
-		// disable automatic refreshing while we update
-		autoRefresh = false;
-
-		var xmlhttp = new XMLHttpRequest();
-		var form = document.getElementById('uploadform');
-
-		if (form.getFormData)
-			var fd = form.getFormData();
-		else
-			var fd = new FormData(form);
-		var file = document.getElementById('updatefile').files[0].name;
-
-		xmlhttp.onload = function()
-		{
-			if (file.endsWith(".bin"))
-			{
-				runUpdate(-1, "/" + file);
-			}
-			document.getElementById("bar").innerHTML = "<p>Upload complete</p>";
-			setTimeout(function() { document.getElementById("bar").innerHTML = "" }, 5000);
-		}
-
-		xmlhttp.open("POST", "/edit");
-		xmlhttp.send(fd);
-	},
 
 	/** bootloader */
 
@@ -794,17 +1066,100 @@ var ui = {
      * ~~~ PARAMETERS ~~~
      */
 
+	refreshParamSaveButtonState: function()
+	{
+		// There are two of these buttons in the markup (dashboard + parameters tab); keep both in sync.
+		var saveButtons = document.querySelectorAll('button[onclick="ui.showParamsSavedModal();"]');
+		for (var i = 0; i < saveButtons.length; i++)
+		{
+			if (ui.unsavedParamChanges)
+			{
+				// Amber "needs attention" rather than red "error" -- nothing has failed, it just needs saving.
+				saveButtons[i].style.background = '#f0ad4e';
+				saveButtons[i].style.color = '#000';
+				saveButtons[i].style.borderColor = '#eea236';
+			}
+			else
+			{
+				// Clear the overrides so the button falls back to the page's normal green style.
+				saveButtons[i].style.background = '';
+				saveButtons[i].style.color = '';
+				saveButtons[i].style.borderColor = '';
+			}
+		}
+	},
+
+	isCommandSuccessful: function(reply)
+	{
+		if (typeof reply !== 'string') return false;
+		var normalized = reply.toLowerCase();
+		if (!normalized) return false;
+		if (normalized.indexOf('error') !== -1 || normalized.indexOf('fail') !== -1 || normalized.indexOf('invalid') !== -1 || normalized.indexOf('timeout') !== -1 || normalized.indexOf('denied') !== -1) {
+			return false;
+		}
+		return true;
+	},
+
+	applyConfirmedParameterValue: function(param, value)
+	{
+		var paramEntry = paramsCache.getEntry(param);
+		if (paramEntry) {
+			paramEntry.value = value;
+		}
+		var row = ui.tableState.paramRows[param];
+		if (!row) return;
+		var input = row.querySelector('input, select');
+		if (!input) return;
+		if (input.tagName === 'SELECT') {
+			input.value = String(value);
+		} else {
+			input.value = value;
+		}
+	},
+
+	queueParameterWrite: function(param, value)
+	{
+		ui.parameterWriteQueue.push({ param: param, value: value });
+		ui.unsavedParamChanges = true;
+		ui.refreshParamSaveButtonState();
+		ui.processParameterWriteQueue();
+	},
+
+	processParameterWriteQueue: function()
+	{
+		if (ui.parameterWriteInFlight || ui.parameterWriteQueue.length === 0) return;
+		ui.parameterWriteInFlight = true;
+		var nextWrite = ui.parameterWriteQueue.shift();
+		var displayValue = nextWrite.value;
+		var paramEntry = paramsCache.getEntry(nextWrite.param);
+		if (paramEntry && paramEntry.enums) {
+			var enumLabel = paramEntry.enums[nextWrite.value];
+			if (enumLabel) {
+				displayValue = nextWrite.value + ' (' + enumLabel + ')';
+			}
+		}
+		modal.emptyModal('small');
+		modal.showModal('small');
+		modal.appendToModal('small', 'Setting ' + nextWrite.param + ' to ' + displayValue + "<br>");
+		var command = 'set ' + nextWrite.param + ' ' + nextWrite.value;
+		inverter.sendCmd(command, function(reply)
+		{
+			modal.appendToModal('small', reply);
+			if (ui.isCommandSuccessful(reply)) {
+				ui.applyConfirmedParameterValue(nextWrite.param, nextWrite.value);
+			} else {
+				ui.unsavedParamChanges = true;
+			}
+			ui.parameterWriteInFlight = false;
+			ui.refreshParamSaveButtonState();
+			ui.processParameterWriteQueue();
+		});
+	},
+
     /** @brief Show modal box with the result of parameter update */
     showParamUpdateModal: async function(param, value)
     {
-    	var c = 'set ' + param + ' ' + value;
-    	modal.emptyModal('small');
-    	modal.showModal('small');
-    	modal.appendToModal('small', 'Setting ' + param + ' to ' + value + "<br>");
-    	inverter.sendCmd(c, function(reply)
-		{
-			modal.appendToModal('small', reply);
-		});
+		ui.queueParameterWrite(param, value);
 		await sleep(2000);
 		modal.hideModal('small');
     },
@@ -812,11 +1167,24 @@ var ui = {
     /** @brief Show confirmation that params have been saved */
     showParamsSavedModal: async function()
     {
-    	ui.sendCmd('save');
     	modal.emptyModal('small');
-    	var msg = "<p style=\"padding:20px;text-align:center;\">Parameters saved</p>";
-    	modal.appendToModal('small', msg);
+    	modal.appendToModal('small', '<p style="padding:20px;text-align:center;">Saving parameters...</p>');
     	modal.showModal('small');
+	inverter.sendCmd('save', function(reply)
+		{
+			if (ui.isCommandSuccessful(reply)) {
+				ui.unsavedParamChanges = false;
+				ui.refreshParamSaveButtonState();
+				modal.emptyModal('small');
+				var msg = "<p style=\"padding:20px;text-align:center;\">Parameters saved</p>";
+				modal.appendToModal('small', msg);
+			} else {
+				modal.emptyModal('small');
+				var msg = "<p style=\"padding:20px;text-align:center;\">Save failed</p>";
+				modal.appendToModal('small', msg);
+				modal.appendToModal('small', '<p>' + reply + '</p>');
+			}
+		});
     	await sleep(2000);
     	modal.hideModal('small');
     },
@@ -839,6 +1207,8 @@ var ui = {
 	{
 		modal.hideModal('small');
 		ui.sendCmd('load');
+		ui.unsavedParamChanges = false;
+		ui.refreshParamSaveButtonState();
 		ui.refresh();
 	},
 
@@ -1313,12 +1683,23 @@ var ui = {
 		// fetch file list and populate table
 		inverter.getFiles(function(files)
 		{
+			files.sort(function(a, b) {
+				return a['name'].toLowerCase().localeCompare(b['name'].toLowerCase());
+			});
 			for ( var i = 0; i < files.length; i++ )
 			{
 				var tr = filesTable.insertRow(-1);
+				// Arbitrary files uploaded/edited through this tab have no version
+				// tracking of their own (unlike the app's static assets), so viewing
+				// or downloading one always busts the cache with the current time
+				// rather than risk the browser serving a stale copy.
+				var cacheBuster = Date.now();
 				// filename name
 				var fileNameCell = tr.insertCell(-1);
-				fileNameCell.innerHTML = "<a href=" + files[i]['name'] + ">" + files[i]['name'] + "</a>";
+				fileNameCell.innerHTML = "<a href=\"/" + files[i]['name'] + "?t=" + cacheBuster + "\">" + files[i]['name'] + "</a>";
+				// download button
+				var downloadFileCell = tr.insertCell(-1);
+				downloadFileCell.innerHTML = "<a href=\"/" + files[i]['name'] + "?download&t=" + cacheBuster + "\" download=\"" + files[i]['name'] + "\"><button><img class=\"buttonimg\" src=\"/icon-download.png\">Download File</button></a>";
 				// delete button
 				var deleteFileCell = tr.insertCell(-1);
 				deleteFileCell.innerHTML = "<button onclick=\"ui.showDeleteFileConfirmationModal('" + files[i]['name'] + "');\"><img class=\"buttonimg\" src=\"/icon-trash.png\">Delete File</button>";
