@@ -336,14 +336,36 @@ var ui = {
 		}
 		ui.setEditMode(false);
 
-		if (!ui.tableState.initialized)
+		// Same condition _fetchParamList() uses to decide connecting-vs-error: once
+		// a failure has already been confirmed (2 strikes) or we've connected
+		// before, don't force this back to the neutral "Connecting..."/spinner
+		// state at the start of every poll cycle just because a render hasn't
+		// happened yet -- that was overwriting an already-correct red error bar
+		// with "Connecting..." every ~2s, right before the fetch below flipped it
+		// back to red again a moment later. Only show it while genuinely still
+		// establishing the very first connection.
+		if (!paramsCache.hasConnectedOnce && paramsCache.failedFetchCount < 2)
 		{
 			document.getElementById("spinner-div").style.visibility = "visible";
 			ui.showConnectingBar();
 		}
 
-		inverter.getParamList(function(values)
+		inverter.getParamList(function(values, succeeded)
 		{
+			// A failed/dropped poll means `values` is just {} (see getParamList()) --
+			// rendering against that would make every row in every table look like it
+			// no longer exists, wiping the whole page blank until the next poll
+			// succeeds. Leave whatever's already on screen alone instead; the
+			// connecting/error bar (driven from inside getParamList itself) is what's
+			// supposed to communicate the problem, not an emptied-out table.
+			if (!succeeded)
+			{
+				document.getElementById("spinner-div").style.visibility = "hidden";
+				ui.refreshParamSaveButtonState();
+				if (replyFunc) replyFunc(values);
+				return;
+			}
+
 			var lastCategory = "";
 			var params = {};
 			var currentParamNames = {};

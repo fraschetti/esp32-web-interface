@@ -28,6 +28,15 @@ var paramsCache = {
     data: undefined,
     dataById: {},
     failedFetchCount: 0,
+    // 'network' (this device never got a response from the ESP at all -- e.g. its
+    // WiFi moved to a different network) vs 'stm' (the ESP responded, but couldn't
+    // get anything out of the STM). Only meaningful while failedFetchCount > 0.
+    lastFailureType: null,
+    // Set once the very first successful fetch happens, and never cleared again --
+    // distinguishes "still establishing the initial connection" (worth a neutral
+    // "Connecting..." grace period) from "was working, now isn't" (not worth
+    // equivocating about; see _fetchParamList()'s use of this below).
+    hasConnectedOnce: false,
 
     get: function(name) {
       if ( paramsCache.data !== undefined )
@@ -95,8 +104,23 @@ var inverter = {
 
 		xmlhttp.onload = function()
 		{
-			if (replyFunc) replyFunc(this.responseText);
+			// A response arrived at all -- the ESP itself is reachable, so any
+			// failure to parse it below is on the ESP<->STM link, not the browser<->ESP one.
+			if (replyFunc) replyFunc(this.responseText, false);
 		}
+
+		// Without these, a request that never completes (e.g. board unreachable)
+		// leaves the caller's replyFunc uncalled forever, which wedges anything
+		// waiting on it (such as ui.refreshInFlight). No response ever arrived here --
+		// this is a transport-level failure (e.g. this device is no longer even on
+		// the ESP's WiFi network), distinct from the ESP responding but reporting
+		// that it can't reach the STM.
+		xmlhttp.onerror = function()
+		{
+			if (replyFunc) replyFunc("", true);
+		}
+		xmlhttp.ontimeout = xmlhttp.onerror;
+		xmlhttp.timeout = 5000;
 
 		if (repeat)
 			req += "&repeat=" + repeat;
@@ -109,9 +133,19 @@ var inverter = {
 	getParamList: function(replyFunc, includeHidden)
 	{
 		var cmd = includeHidden ? "json hidden" : "json";
+		inverter._fetchParamList(cmd, false, replyFunc);
+	},
 
-		inverter.sendCmd(cmd, function(reply) {
+	/** @brief internal to getParamList() -- a single dropped poll or stalled
+	 * transfer is routine (WiFi jitter, an STM hiccup) and shouldn't be visible
+	 * to the user or the render pipeline, so the first failure is retried once,
+	 * silently, before it's allowed to affect failedFetchCount/the connecting-
+	 * error bar/the caller at all. Only a failure that survives the retry counts. */
+	_fetchParamList: function(cmd, isRetry, replyFunc)
+	{
+		inverter.sendCmd(cmd, function(reply, transportFailed) {
 			var params = {};
+			var succeeded = false;
 			try
 			{
 				params = JSON.parse(reply);
@@ -124,25 +158,77 @@ var inverter = {
 					if (name == "version")
 						inverter.firmwareVersion = parseFloat(param.value);
 				}
-				paramsCache.failedFetchCount = 0;
+				succeeded = true;
 			}
 			catch(ex)
 			{
-        paramsCache.failedFetchCount += 1;
-        if ( paramsCache.failedFetchCount >= 2 ){
-          ui.showCommunicationErrorBar();
-        }
+				// Otherwise a failed parse just disappears -- no way to tell a
+				// truncation from dropped bytes from garbage without this. Logged for
+				// both the initial attempt and its retry, since either one failing (or
+				// both) is itself informative about whether this is a one-off blip or
+				// something more persistent.
+				console.error(
+					'[inverter] ' + cmd + ' ' + (isRetry ? '(retry)' : '(first attempt)') +
+					' failed to parse as JSON.' +
+					' transportFailed=' + transportFailed +
+					' replyLength=' + (reply ? reply.length : 0) +
+					' parseError=' + ex.message
+				);
+				console.error('[inverter] raw reply was:', reply);
 			}
-			if ( paramsCache.failedFetchCount < 2 )
+
+			if (!succeeded && !isRetry)
 			{
+				inverter._fetchParamList(cmd, true, replyFunc);
+				return;
+			}
+
+			// One shared decision instead of independent checks -- these must stay
+			// mutually exclusive, or a failure can show a bar and then immediately
+			// hide it again in the same tick (visible as a flash).
+			if ( succeeded )
+			{
+				paramsCache.failedFetchCount = 0;
+				paramsCache.lastFailureType = null;
+				paramsCache.hasConnectedOnce = true;
 				ui.hideCommunicationErrorBar();
 			}
-			paramsCache.setData(params);
-			if (replyFunc) replyFunc(params);
+			else
+			{
+				paramsCache.failedFetchCount += 1;
+				// An empty/unparseable body with no transport error means the ESP itself
+				// answered fine -- the STM just didn't (see handleCommand() in the .ino,
+				// which still sends a 200 with an empty body when the STM doesn't reply).
+				paramsCache.lastFailureType = transportFailed ? 'network' : 'stm';
+
+				// "Connecting..." is only meaningful while establishing the very first
+				// connection -- a neutral grace period covering normal boot-up settling,
+				// not yet a confirmed problem (hence still waiting for a second strike
+				// below). Once we've connected at least once, we already know the link
+				// works, so any failure after that is worth flagging immediately rather
+				// than cycling through "Connecting..." first -- that just reads as
+				// flickering between states instead of one steady "something's wrong"
+				// signal while retries keep happening quietly underneath.
+				if ( paramsCache.hasConnectedOnce || paramsCache.failedFetchCount >= 2 )
+				{
+					ui.showCommunicationErrorBar(paramsCache.lastFailureType);
+				}
+				else
+				{
+					ui.showConnectingBar();
+				}
+			}
+
+			// Only replace the cache on success -- overwriting it with {} on a
+			// failure wiped out every previously-known value, which in turn made
+			// every table on screen render as empty. Stale-but-real data beats
+			// momentarily blanking everything.
+			if (succeeded) paramsCache.setData(params);
+			if (replyFunc) replyFunc(params, succeeded);
 		});
 	},
 
-	getValues: function(items, repeat, replyFunc)
+	getValues: function(items, repeat, replyFunc, isRetry)
 	{
 		var process = function(reply)
 		{
@@ -159,6 +245,35 @@ var inverter = {
 				values[items[signalIdx]].push(val);
 				signalIdx = (signalIdx + 1) % items.length;
 			}
+
+			// A dropped/stalled stream request otherwise still lands here with an
+			// empty (or partial) reply -- silently missing values[] entries entirely
+			// rather than an explicit error. Callers (e.g. plot.js's acquire loop)
+			// have no way to tell that apart from "the STM genuinely has nothing for
+			// this item," so a single blip would visibly desync a chart (its time
+			// axis still advances for this batch, but with no matching data point).
+			// Retry once, silently, before handing back anything incomplete.
+			var succeeded = Object.keys(values).length === items.length;
+			if (!succeeded)
+			{
+				// Same visibility gap as _fetchParamList() -- otherwise there's no way
+				// to tell which items came back short, or whether the reply was empty,
+				// truncated, or just garbled.
+				console.error(
+					'[inverter] getValues ' + (isRetry ? '(retry)' : '(first attempt)') +
+					' expected ' + items.length + ' item(s) [' + items.join(',') + ']' +
+					' but got ' + Object.keys(values).length + ' [' + Object.keys(values).join(',') + ']' +
+					' replyLength=' + (reply ? reply.length : 0)
+				);
+				console.error('[inverter] raw reply was:', reply);
+
+				if (!isRetry)
+				{
+					inverter.getValues(items, repeat, replyFunc, true);
+					return;
+				}
+			}
+
 			replyFunc(values);
 		};
 
@@ -251,23 +366,6 @@ var inverter = {
 		}
 		filesRequest.open("GET", "/list", true);
 		filesRequest.send();
-	},
-
-	/** @brief delete a file from the spiffs filessytem on the esp8266 */
-	deleteFile: function(filename, replyFunc)
-	{
-		var deleteFileRequest = new XMLHttpRequest();
-		deleteFileRequest.onload = function()
-		{
-			var responseJson = JSON.parse(this.responseText);
-			replyFunc(responseJson);
-		}
-		deleteFileRequest.onerror = function()
-		{
-			alert("error");
-		}
-		deleteFileRequest.open("DELETE", "/edit?f=" + filename, true);
-		deleteFileRequest.send();
 	}
 
 
