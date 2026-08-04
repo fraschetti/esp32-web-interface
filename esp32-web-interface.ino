@@ -798,8 +798,7 @@ void setup(void){
   server.on("/cmd", handleCommand);
   server.on("/fwupdate", handleUpdate);
   server.on("/baud", handleBaud);
-  server.on("/version", [](){ server.send(200, "text/plain", "v2.3"); });
-  
+
   //called when the url is not defined here
   //use it to load content from SPIFFS
   server.onNotFound([](){

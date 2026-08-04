@@ -319,7 +319,14 @@ var ui = {
 		}
 	},
 
-	/** @brief fill out version box in the bottom left corner of the screen */
+	/** @brief fill out version box in the bottom left corner of the screen.
+	 * This is the only place the web interface's own version lives -- there
+	 * used to also be a GET /version endpoint on the .ino side reporting a
+	 * second, independent hardcoded copy of the same string, but nothing in
+	 * the UI ever called it. Removed rather than fetched from, since fetching
+	 * it would just trade "two hardcoded copies that can drift" for "an extra
+	 * round-trip to fetch a value that only changes on release" -- not worth
+	 * it for one string. */
 	populateVersion: function()
 	{
 		var versionDiv = document.getElementById("version");
