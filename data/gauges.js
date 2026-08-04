@@ -33,9 +33,15 @@ function onLoad()
 function createGauges()
 {
 	var div = document.getElementById("gauges");
-	var paramPart = document.location.href.split("items=");
-	items = paramPart[1].split(",");
-	
+	var itemsParam = new URLSearchParams(document.location.search).get("items");
+	items = itemsParam ? itemsParam.split(",") : [];
+
+	if (!items.length)
+	{
+		div.textContent = "No items specified. Open this page via Plot & Gauge's \"Launch gauges\" button.";
+		return;
+	}
+
 	for (var i = 0; i < items.length; i++)
 	{
 		var name = items[i];

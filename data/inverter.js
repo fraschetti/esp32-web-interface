@@ -86,7 +86,12 @@ var inverter = {
 	sendCmd: function(cmd, replyFunc, repeat)
 	{
 		var xmlhttp=new XMLHttpRequest();
-		var req = "/cmd?cmd=" + cmd;
+		// Encoded because cmd can be raw user input (the dashboard command box) --
+		// unencoded, a stray &, #, or % would corrupt the query string. The
+		// server side decodes it back automatically, so this round-trips fine
+		// for the space-containing commands other callers already send (e.g.
+		// "set param value").
+		var req = "/cmd?cmd=" + encodeURIComponent(cmd);
 
 		xmlhttp.onload = function()
 		{
@@ -173,7 +178,15 @@ var inverter = {
 	 */
 	parseEnum: function(unit)
 	{
-		var expr = /(\-{0,1}[0-9]+)=([a-zA-Z0-9_\-\.]+)[,\s]{0,2}|([a-zA-Z0-9_\-\.]+)[,\s]{1,2}/g;
+		// Was two alternatives ("N=Name" pairs, or a bare "Name" token with no
+		// index) -- but only res[1]/res[2] (the first alternative's groups) were
+		// ever read below, so a bare-token match silently set enums[undefined] =
+		// undefined instead of doing anything useful. Removed rather than wired
+		// up, since the docstring/example format above is exclusively "N=Name"
+		// pairs and there's no documented intent for what a bare token would even
+		// mean here. Also widened the index to accept decimals (was integer-only),
+		// matching how negative/decimal param indices are actually reported.
+		var expr = /(\-{0,1}[0-9\.]+)=([a-zA-Z0-9_\-\.]+)[,\s]{0,2}/g;
 		var enums = new Array();
 		var res = expr.exec(unit);
 

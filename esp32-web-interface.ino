@@ -281,6 +281,11 @@ void handleFileUpload(){
     if(fsUploadFile)
       fsUploadFile.close();
     //DBG_OUTPUT_PORT.print("handleFileUpload Size: "); DBG_OUTPUT_PORT.println(upload.totalSize);
+  } else if(upload.status == UPLOAD_FILE_ABORTED){
+    // Client disconnected mid-upload -- without this, fsUploadFile stays open
+    // forever, since UPLOAD_FILE_END never fires for an aborted transfer.
+    if(fsUploadFile)
+      fsUploadFile.close();
   }
 }
 
@@ -394,8 +399,8 @@ void handleSdCardList() {
 
 void handleFileList() {
   String path = "/";
-  if(server.hasArg("dir")) 
-    String path = server.arg("dir");
+  if(server.hasArg("dir"))
+    path = server.arg("dir");
   //DBG_OUTPUT_PORT.println("handleFileList: " + path);
   File root = SPIFFS.open(path);
   String output = "[";
@@ -543,16 +548,26 @@ static uint32_t crc32(uint32_t* data, uint32_t len, uint32_t crc)
 static void handleUpdate()
 {
   if(!server.hasArg("step") || !server.hasArg("file")) {server.send(500, "text/plain", "BAD ARGS"); return;}
+
+  // MAX_PAGE_SIZE_BYTES bounds a fixed-size stack buffer below -- pagesize is
+  // client-supplied, and sizing a stack array directly from it (as this used to)
+  // let an oversized value overflow the stack and crash the device. Resolved
+  // (and clamped) before computing `pages` too: that used to run against the
+  // still-default 1024 regardless of a pagesize override applied afterward,
+  // reporting a page count that didn't match the chunking actually used below.
+  const size_t MAX_PAGE_SIZE_BYTES = 4096;
   size_t PAGE_SIZE_BYTES = 1024;
+  if (server.hasArg("pagesize"))
+  {
+    long requestedPageSize = server.arg("pagesize").toInt();
+    if (requestedPageSize > 0 && (size_t)requestedPageSize <= MAX_PAGE_SIZE_BYTES)
+      PAGE_SIZE_BYTES = requestedPageSize;
+  }
+
   int step = server.arg("step").toInt();
   File file = SPIFFS.open(server.arg("file"), "r");
   uint8_t pages = (file.size() + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES;
   String message;
-
-  if (server.hasArg("pagesize"))
-  {
-    PAGE_SIZE_BYTES = server.arg("pagesize").toInt();
-  }
 
   if (step == -1)
   {
@@ -596,18 +611,18 @@ static void handleUpdate()
   {
     bool repeat = true;
     file.seek(step * PAGE_SIZE_BYTES);
-    char buffer[PAGE_SIZE_BYTES];
-    size_t bytesRead = file.readBytes(buffer, sizeof(buffer));
+    char buffer[MAX_PAGE_SIZE_BYTES];
+    size_t bytesRead = file.readBytes(buffer, PAGE_SIZE_BYTES);
 
     while (bytesRead < PAGE_SIZE_BYTES)
       buffer[bytesRead++] = 0xff;
-    
+
     uint32_t crc = crc32((uint32_t*)buffer, PAGE_SIZE_BYTES / 4, 0xffffffff);
 
     while (repeat)
     {
       //Inverter.write(buffer, sizeof(buffer));
-      uart_write_bytes(INVERTER_PORT, buffer, sizeof(buffer));
+      uart_write_bytes(INVERTER_PORT, buffer, PAGE_SIZE_BYTES);
       //while (!Inverter.available());
       char res;// = Inverter.read();
       while(uart_read_bytes(INVERTER_PORT, &res, 1, UART_TIMEOUT)<=0);
@@ -783,7 +798,7 @@ void setup(void){
   server.on("/cmd", handleCommand);
   server.on("/fwupdate", handleUpdate);
   server.on("/baud", handleBaud);
-  server.on("/version", [](){ server.send(200, "text/plain", "1.1.R"); });
+  server.on("/version", [](){ server.send(200, "text/plain", "v2.3"); });
   
   //called when the url is not defined here
   //use it to load content from SPIFFS

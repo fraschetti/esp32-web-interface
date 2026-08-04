@@ -97,7 +97,7 @@ var log = {
 	    }
 
 		log.textArea.innerHTML += "\r\n";
-		log.acquire(log.samples);
+		log.acquire();
 	},
 
 	stop: function()
@@ -129,7 +129,7 @@ var log = {
 		downloadLink.click();
 	},
 
-	acquire: function(samples)
+	acquire: function()
 	{
 		if ( log.stopLogging ){ return; }
 
@@ -157,7 +157,7 @@ var log = {
 				line += "\r\n";
 				log.textArea.innerHTML += line;
 			    log.textArea.scrollTop = log.textArea.scrollHeight;
-				log.acquire(samples);
+				log.acquire();
 			});
 	},
 }
