@@ -79,6 +79,18 @@ bool fastUart = false;
 bool fastUartAvailable = true;
 char uartMessBuff[UART_MESSBUF_SIZE];
 
+// Deferred AP reconfiguration: applying WiFi.softAP() immediately deauthenticates
+// the very client whose request is asking for the change, so the confirmation
+// response has to have a real chance to be transmitted and acknowledged first.
+// A single blocking delay() in the request handler isn't enough time for that on
+// real hardware, so the actual change is applied a couple of seconds later from
+// loop(), after several more handleClient()/background WiFi ticks have run.
+bool pendingApChange = false;
+String pendingApSSID;
+String pendingApPW;
+unsigned long pendingApChangeAtMillis = 0;
+#define AP_CHANGE_DELAY_MS 2500UL
+
 WebServer server(80);
 HTTPUpdateServer updater;
 //holds the current upload
@@ -769,33 +781,40 @@ static void handleUpdate()
 
 static void handleWifi()
 {
-  bool updated = true;
-  if(server.hasArg("apSSID") && server.hasArg("apPW")) 
+  bool apChanged = server.hasArg("apSSID") && server.hasArg("apPW");
+  bool staChanged = server.hasArg("staSSID") && server.hasArg("staPW");
+  String apSSID = server.arg("apSSID");
+  String apPW = server.arg("apPW");
+  String staSSID = server.arg("staSSID");
+  String staPW = server.arg("staPW");
+
+  if(!apChanged && !staChanged)
   {
-    WiFi.softAP(server.arg("apSSID").c_str(), server.arg("apPW").c_str());
-  }
-  else if(server.hasArg("staSSID") && server.hasArg("staPW")) 
-  {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.begin(server.arg("staSSID").c_str(), server.arg("staPW").c_str());
-  }
-  else
-  {
-    File file = SPIFFS.open("/wifi.html", "r");
-    String html = file.readString();
-    file.close();
-    html.replace("%staSSID%", WiFi.SSID());
-    html.replace("%apSSID%", WiFi.softAPSSID());
-    html.replace("%staIP%", WiFi.localIP().toString());
-    server.send(200, "text/html", html);
-    updated = false;
+    String json = "{\"apSSID\":\"" + WiFi.softAPSSID() + "\",\"staSSID\":\"" + WiFi.SSID() +
+      "\",\"staIP\":\"" + WiFi.localIP().toString() + "\"}";
+    server.send(200, "application/json", json);
+    return;
   }
 
-  if (updated)
+  // Acknowledge before applying anything -- for an AP change this response may
+  // or may not reach the client before the radio restarts below (deferred a
+  // couple of seconds to give it a chance), but the client-side UI no longer
+  // depends on it: it already warned before submitting and shows its own
+  // "restarting, reconnect if needed" notice regardless of whether this
+  // request completes.
+  server.send(200, "text/plain", "ok");
+
+  if (apChanged)
   {
-    File file = SPIFFS.open("/wifi-updated.html", "r");
-    size_t sent = server.streamFile(file, getContentType("wifi-updated.html"));
-    file.close();    
+    pendingApSSID = apSSID;
+    pendingApPW = apPW;
+    pendingApChange = true;
+    pendingApChangeAtMillis = millis() + AP_CHANGE_DELAY_MS;
+  }
+  else if (staChanged)
+  {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.begin(staSSID.c_str(), staPW.c_str());
   }
 }
 
@@ -985,6 +1004,12 @@ void loop(void){
   // note: ArduinoOTA.handle() calls MDNS.update();
   server.handleClient();
   ArduinoOTA.handle();
+
+  if (pendingApChange && (long)(millis() - pendingApChangeAtMillis) >= 0)
+  {
+    pendingApChange = false;
+    WiFi.softAP(pendingApSSID.c_str(), pendingApPW.c_str());
+  }
 
   if((WiFi.softAPgetStationNum() > 0) || (WiFi.status() == WL_CONNECTED))
   { //have connections so stop logging

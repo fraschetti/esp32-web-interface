@@ -471,7 +471,30 @@ You can also program with a cable, see <a href="https://openinverter.org/forum/v
 
 
 				<!-- WIFI SETTINGS -->
-				<div id="wifi" class="tabdiv main-content"></div>
+				<div id="wifi" class="tabdiv main-content">
+					<div class="main-left">
+						<h2>Access Point Settings</h2>
+						Here you can specify SSID and password of the access point that is created by the inverter.
+						<form id="wifiStationForm" enctype="multipart/form-data" action="wifi" method="POST" onsubmit="return false;">
+							<p><label for="apSSID">AP SSID: </label><input id="apSSID" name="apSSID" type="text" autocomplete="off"/></p>
+							<p><label for="apPW">AP WPA2 Password: </label><input id="apPW" name="apPW" type="password" autocomplete="new-password" title="Must be at leat 8 characters long"/>
+								<a href="#" id="apPW-toggle" class="pw-toggle" onclick="wifi.togglePasswordVisibility('apPW'); return false;">Show</a></p><br>
+							<a href="#" onclick="wifi.wifiStationForm('wifiStationForm');"><button type="button">
+								<img class="buttonimg" src="/icon-check-circle.png?v=__CACHE_VERSION__">Modify</button></a>
+						</form>
+						<hr>
+						<h2>Station Settings</h2>
+						Here you can specify a Wifi network that the inverter joins.
+						<form id="wifiClientForm" enctype="multipart/form-data" action="wifi" method="POST" onsubmit="return false;">
+							<p><label for="staSSID">Network SSID: </label><input id="staSSID" name="staSSID" type="text" autocomplete="off"/></p>
+							<p><label for="staPW">WPA2 Password: </label><input id="staPW" name="staPW" type="password" autocomplete="new-password" />
+								<a href="#" id="staPW-toggle" class="pw-toggle" onclick="wifi.togglePasswordVisibility('staPW'); return false;">Show</a></p>
+							Current IP Address: <span id="staIP"></span>
+							<a href="#" onclick="wifi.wifiStationForm('wifiClientForm');"><button type="button">
+								<img class="buttonimg" src="/icon-check-circle.png?v=__CACHE_VERSION__">Modify</button></a>
+						</form>
+					</div>
+				</div>
 
 				<!-- FILES -->
 				<div id="files" class="tabdiv main-content">
