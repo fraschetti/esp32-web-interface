@@ -370,6 +370,23 @@ tr:hover {
     width: 100%;
 }
 
+.favorite-toggle {
+    /* Override the global button{} rule's display:flex (block-level), which
+       otherwise pushes this onto its own line instead of sitting inline
+       next to the value name. */
+    display: inline-flex;
+    border: none;
+    background: none;
+    cursor: pointer;
+    padding: 0 6px 0 0;
+    color: #999;
+    vertical-align: middle;
+}
+
+.favorite-toggle.is-favorite {
+    color: #d4a017;
+}
+
 /* content divs */
 
 .main-content {
@@ -572,6 +589,27 @@ tr:hover {
   width: 30px;
   height: 17px;
   margin-right: 10px;
+}
+
+/* A toggle sitting inline in a heading, in the whitespace after short text,
+   rather than in its own control row/sidebar. */
+.section-heading {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+}
+
+.favorites-live-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.7em;
+    font-weight: normal;
+    color: #666;
+}
+
+.inline-toggle {
+    margin-right: 0;
 }
 
 /* Hide default HTML checkbox */

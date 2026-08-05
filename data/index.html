@@ -338,19 +338,44 @@ You can also program with a cable, see <a href="https://openinverter.org/forum/v
 					</div>
 
 					<div class="main-left">
-						<h2 id="spot">Spot Values</h2>
+						<div id="favorites-section" style="display: none;">
+							<h2 class="section-heading">Favorites
+								<span class="favorites-live-control" id="favorites-live-label" title="Real-time updates (up to 9 favorites)">
+									<label class="switch inline-toggle">
+										<input id="favorites-live-checkbox" type="checkbox" onclick="ui.toggleFavoritesLive(this.checked);"><span class="slider round"></span>
+									</label>
+									Real-time
+								</span>
+							</h2>
 
-						<table id="spotValues" class="fullheight">
-							<thead>
-								<tr>
-									<th>Name</th>
-									<th>Value</th>
-									<th>Unit</th>
-								</tr>
-							</thead>
-							<tbody id="spotBody">
-							</tbody>
-						</table>
+							<table id="favoriteSpotValues">
+								<thead>
+									<tr>
+										<th>Name</th>
+										<th>Value</th>
+										<th>Unit</th>
+									</tr>
+								</thead>
+								<tbody id="favoriteSpotBody">
+								</tbody>
+							</table>
+						</div>
+
+						<div id="spot-values-section">
+							<h2 id="spot">Spot Values</h2>
+
+							<table id="spotValues" class="fullheight">
+								<thead>
+									<tr>
+										<th>Name</th>
+										<th>Value</th>
+										<th>Unit</th>
+									</tr>
+								</thead>
+								<tbody id="spotBody">
+								</tbody>
+							</table>
+						</div>
 					</div>
 
 				</div>
