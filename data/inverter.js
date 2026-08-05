@@ -375,7 +375,7 @@ var inverter = {
 		inverter.sendCmd(cmd);
 	},
 
-    /** @brief get a list of files in the spiffs filesystem on the esp8266 */
+    /** @brief get a list of files in the spiffs filesystem on the esp32 */
 	getFiles: function(replyFunc)
 	{
 		var filesRequest = new XMLHttpRequest();
