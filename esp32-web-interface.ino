@@ -338,7 +338,19 @@ bool handleFileRead(String path){
     String html = file.readString();
     file.close();
     html.replace(CACHE_VERSION_PLACEHOLDER, readCacheVersion());
-    server.send(200, contentType, html);
+
+    // Chunked rather than a single length-explicit send() -- see the matching
+    // fix/explanation in handleCommand() above. Lower-frequency exposure here
+    // (once per page load, not every poll), but the same Content-Length vs.
+    // chunked framing risk applies to any response, not just this one.
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, contentType, "");
+    const size_t sendBatchSize = 1024;
+    for (size_t offset = 0; offset < html.length(); offset += sendBatchSize)
+    {
+      server.sendContent(html.substring(offset, offset + sendBatchSize));
+    }
+    server.sendContent("");
     return true;
   }
 
@@ -637,7 +649,39 @@ static void handleCommand() {
   } while (len > 0);
   DBG_OUTPUT_PORT.println(output);
   server.sendHeader("Access-Control-Allow-Origin","*");
-  server.send(200, "text/json", output);
+
+  // NOTE: this used to be a single length-explicit server.send(200, ..., output)
+  // call. Confirmed on real esp8266 hardware (this project's sibling UI, same
+  // WebServer library lineage) that this pattern causes ERR_CONTENT_LENGTH_MISMATCH:
+  // WebServer's send() and sendContent() both bottom out in the same Stream
+  // send loop, which already chunks by the TCP buffer's actual availableForWrite()
+  // regardless of how big a buffer you hand it in one call -- the real difference
+  // is which HTTP framing gets used. setContentLength(CONTENT_LENGTH_UNKNOWN)
+  // below makes the header Transfer-Encoding: chunked instead of Content-Length,
+  // and each sendContent() call becomes one self-delimited chunk on the wire. A
+  // Content-Length response holds the entire transfer to one exact byte-count
+  // promise from the first byte; if the connection ends even slightly short of
+  // that for any reason, the browser's diagnosis is specifically
+  // ERR_CONTENT_LENGTH_MISMATCH. Chunked framing has no such cumulative promise
+  // to violate. Unlike esp8266's version of this function, `output` here is
+  // already read to completion before any network I/O happens (no interleaved
+  // UART-read/network-send risk to guard against), so no malloc'd-buffer change
+  // is needed to go with this -- only the send mechanism itself.
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/json", "");
+
+  // Batched (rather than one sendContent() per small UART-sized chunk) purely to
+  // avoid one TCP packet per tiny chunk -- all reading is done by this point, so
+  // these calls can take however long they take without risking UART data loss.
+  const size_t sendBatchSize = 1024;
+  for (size_t offset = 0; offset < output.length(); offset += sendBatchSize)
+  {
+    server.sendContent(output.substring(offset, offset + sendBatchSize));
+  }
+
+  // Chunked transfer encoding (CONTENT_LENGTH_UNKNOWN above) needs an explicit
+  // final empty chunk to terminate correctly.
+  server.sendContent("");
 }
 
 static uint32_t crc32_word(uint32_t Crc, uint32_t Data)
