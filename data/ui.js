@@ -53,6 +53,7 @@ var ui = {
 		paramRows: {},
 		spotRows: {},
 		favoriteSpotRows: {},
+		categoryRows: {},
 		initialized: false,
 		statusInitialized: false,
 		statusCells: {}
@@ -620,7 +621,6 @@ var ui = {
 		for (var i = 0; i < favoriteNames.length; i++) favoriteSet[favoriteNames[i]] = true;
 		ui.refreshFavoritesLiveAvailability(favoriteNames.length);
 
-		var lastCategory = "";
 		var params = {};
 		var currentParamNames = {};
 		var currentSpotNames = {};
@@ -635,6 +635,7 @@ var ui = {
 			ui.tableState.paramRows = {};
 			ui.tableState.spotRows = {};
 			ui.tableState.favoriteSpotRows = {};
+			ui.tableState.categoryRows = {};
 			ui.tableState.initialized = true;
 		}
 
@@ -644,7 +645,7 @@ var ui = {
 
 			// Get docstring
 			var docstring = docstrings.get(name);
-			if ( ! docstring == "" )
+			if ( docstring !== "" )
 			{
 				var nameWithTooltip = "<div class=\"tooltip\">" + name + "<span class=\"tooltiptext\">" + docstring + "</span></div>";
 			}
@@ -664,46 +665,67 @@ var ui = {
 				if ( !(param.category in ui.categoryVisible) )
 					ui.categoryVisible[param.category] = true;
 
-				if (param.category != lastCategory && isInitialRender)
+				// Create the category's header row the first time any of its params is
+				// seen, rather than only during the very first render -- params/categories
+				// are cached and reused across refreshes (not torn down and rebuilt each
+				// poll like the old code did), so gating this on "initial render only" meant
+				// a category whose params didn't happen to be part of that first response
+				// (e.g. a hidden category, or one added later) would never get a header at
+				// all, leaving its rows looking ungrouped.
+				if (!ui.tableState.categoryRows[param.category])
 				{
 					var icon = ui.categoryVisible[param.category] ? '-' : '+';
 					ui.addRow(tableParam, [ '<BUTTON onclick="ui.toggleVisibility(\'' +
 						param.category + '\');" style="background: none; border: none; font-weight: bold;">' + icon + ' ' +
 						param.category + '</BUTTON>' ], true);
-					lastCategory = param.category;
+					ui.tableState.categoryRows[param.category] = true;
 				}
 
 				if (param.enums)
 				{
-					if (param.enums[param.value])
+					// A handful of enums (pinswap, and the read-only canio/status spot
+					// values) are combinable bit flags rather than a mutually exclusive
+					// choice -- checking param.value against a single enum key (the old
+					// approach) got this wrong for any actual combination (e.g. pinswap=3),
+					// which fell through to a read-only, uneditable bullet list with no way
+					// to change it at all. Detected structurally instead (3+ non-zero keys,
+					// all powers of two), so it stays correct regardless of the param's
+					// current value.
+					if (ui.isBitmaskEnum(param.enums))
 					{
-
+						valInput = '<span class="bitmask-group">';
+						for (var key in param.enums)
+						{
+							if (Number(key) === 0) continue; // nothing to toggle for e.g. "0=None"
+							var bitHelp = docstrings.getEnumHelp(name, key, param.enums[key]);
+							var bitTitle = bitHelp ? ' title="' + ui.escapeAttr(bitHelp) + '"' : '';
+							var bitChecked = (param.value & key) ? ' checked' : '';
+							valInput += '<label class="bitmask-bit"' + bitTitle + '><input type="checkbox" data-bit="' + key + '"' + bitChecked +
+								' onchange="ui.toggleBitmaskParam(\'' + name + '\', ' + key + ', this.checked)"/>' + param.enums[key] + '</label>';
+						}
+						valInput += '</span>';
+					}
+					else
+					{
 					    valInput = '<SELECT onchange="ui.showParamUpdateModal(\'' + name + '\', this.value)">';
 
 					    for (var idx in param.enums)
 					    {
+					    	var optHelp = docstrings.getEnumHelp(name, idx, param.enums[idx]);
       						valInput += '<OPTION value="' + idx + '"';
+						    if (optHelp) valInput += ' title="' + ui.escapeAttr(optHelp) + '"';
 						    if (idx == param.value)
 							    valInput += " selected";
 						    valInput += '>' + param.enums[idx] + '</OPTION>';
 					    }
-					}
-					else
-					{
- 						valInput = "<ul>";
-						for (var key in param.enums)
-						{
-							if (param.value & key)
-								valInput += "<li>" + param.enums[key];
-						}
-						valInput += "</ul>";
+					    valInput += '</SELECT>';
 					}
 					unit = "";
 				}
 				else
 				{
 					valInput = '<INPUT type="number" min="' + param.minimum + '" max="' + param.maximum +
-						'" step="0.05" value="' + param.value + '" onchange="ui.showParamUpdateModal(\'' + name + '\', this.value)"/>';
+						'" step="' + (Number.isInteger(param.value) ? 1 : 0.04) + '" value="' + param.value + '" onchange="ui.showParamUpdateModal(\'' + name + '\', this.value)"/>';
 				}
 
 				if (param.i !== undefined)
@@ -1480,6 +1502,50 @@ var ui = {
 		} else {
 			input.value = value;
 		}
+	},
+
+	/** @brief structurally detect a combinable bit-flag enum (e.g. pinswap's
+	 * "1=Currents12, 2=SinCos, 4=PWMOutput13, 8=PWMOutput23") as opposed to a
+	 * mutually exclusive choice (e.g. opmode's "0=Off, 1=Run, ..., 6=AcHeat")
+	 * -- rather than checking whether the param's *current* value happens to
+	 * match a single enum key, which is wrong for any real combination (e.g.
+	 * pinswap=3) and was the reason bitmask params fell back to an uneditable
+	 * read-only list. A sequential/mutually-exclusive enum will almost always
+	 * include a non-power-of-two option (opmode has 3, 5, 6; dirmode has 3;
+	 * potmode has 3, 6; etc.), so requiring every non-zero key to be a power
+	 * of two, with at least 3 of them, reliably tells the two apart for every
+	 * enum this firmware currently defines. */
+	isBitmaskEnum: function(enums)
+	{
+		var nonZeroKeys = [];
+		for (var key in enums)
+		{
+			var n = Number(key);
+			if (n !== 0) nonZeroKeys.push(n);
+		}
+		if (nonZeroKeys.length < 3) return false;
+		for (var i = 0; i < nonZeroKeys.length; i++)
+		{
+			if ((nonZeroKeys[i] & (nonZeroKeys[i] - 1)) !== 0) return false;
+		}
+		return true;
+	},
+
+	/** @brief flip a single bit of a bitmask param and write the resulting
+	 * combined value -- e.g. toggling "SinCos" on for pinswap while
+	 * "Currents12" is already set. */
+	toggleBitmaskParam: function(name, bit, checked)
+	{
+		var entry = paramsCache.getEntry(name);
+		var current = (entry && entry.value) || 0;
+		var next = checked ? (current | bit) : (current & ~bit);
+		ui.showParamUpdateModal(name, next);
+	},
+
+	/** @brief escape a string for safe use inside an HTML attribute value. */
+	escapeAttr: function(str)
+	{
+		return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 	},
 
 	queueParameterWrite: function(param, value)

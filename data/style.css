@@ -199,6 +199,21 @@ textarea {
     width: 98%;
 }
 
+/* Checkbox group for combinable bit-flag params (e.g. pinswap) -- see
+   ui.isBitmaskEnum()/toggleBitmaskParam(). */
+.bitmask-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+}
+
+.bitmask-bit {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+}
+
 input[type=number]{
     width: 6em;
 }

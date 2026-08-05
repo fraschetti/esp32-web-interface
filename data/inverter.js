@@ -91,6 +91,20 @@ var inverter = {
 
 	firmwareVersion: 0,
 
+	// This project's docstrings.js (name + per-option tooltips) is written and
+	// verified specifically against stm32-sine/stm32-sine-FOC -- but this same
+	// UI is also used against several sibling firmwares from the same author
+	// family (Stm32-vcu, stm32-charger, stm32-island, bms-software; see
+	// README.md's firmware list) that happen to reuse many of the same param
+	// names for *different* things (e.g. stm32-charger's opmode enum is
+	// "0=Off,1=Wait,2=Run,3=Exit" -- nothing like stm32-sine's). The per-option
+	// enum tooltip already guards against showing a wrong explanation next to a
+	// mismatched live label (see docstrings.getEnumHelp()), but the name-level
+	// docstring has no equivalent per-entry signal to check against. Starts
+	// false (no tooltips) until positively confirmed, rather than defaulting to
+	// "probably fine" -- see below.
+	isSineFirmwareFamily: false,
+
 	/** @brief send a command to the inverter */
 	sendCmd: function(cmd, replyFunc, repeat)
 	{
@@ -156,7 +170,17 @@ var inverter = {
 					param.enums = inverter.parseEnum(param.unit);
 
 					if (name == "version")
+					{
 						inverter.firmwareVersion = parseFloat(param.value);
+						// stm32-sine/FOC's version string is the one place this firmware
+						// family self-identifies -- its VERSTR macro always ends in
+						// "-sine" or "-foc" (see stm32-sine's include/param_prj.h).
+						// Sibling firmwares (stm32-charger, stm32-island, Stm32-vcu) don't
+						// use this suffix convention at all, so its absence is a reliable
+						// (if one-directional) signal that this isn't stm32-sine.
+						var versionString = param.enums ? param.enums[param.value] : null;
+						inverter.isSineFirmwareFamily = !!(versionString && /-(sine|foc)$/.test(versionString));
+					}
 				}
 				succeeded = true;
 			}
