@@ -326,12 +326,18 @@ tr:hover {
 }
 
 .tablink {
-    width: 200px;
+    /* Always exactly as wide as #navbar itself (180px normally, 60px collapsed
+       via ui.shrinkNavbar()) -- a fixed 200px here used to just get clipped by
+       #navbar's overflow-x:hidden when collapsed, instead of resizing, which
+       showed as a truncated/off-center sliver of the row rather than a clean
+       icon-only link. */
+    width: 100%;
     display: flex;
     justify-content: center;
     align-items: center;
     line-height: 30px;
     padding: 0px;
+    cursor: pointer;
 }
 
 .tablink.is-active {
