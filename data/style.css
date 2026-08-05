@@ -164,6 +164,7 @@ html, body {
     margin-right: auto;
     display: block;
     float: none;
+    cursor: pointer;
 }
 
 
@@ -237,6 +238,7 @@ form {
     align-items: center;
     flex-grow: 0;
     border-radius: 4px;
+    cursor: pointer;
 }
 
 .butt label:hover {
@@ -258,6 +260,7 @@ button {
     justify-content: center;
     align-items: center;
     border-radius: 4px;
+    cursor: pointer;
 }
 
 button:hover, input[type=file]:hover, input[type=button]:hover {
@@ -509,6 +512,7 @@ tr:hover {
     float: right;
     font-size: 28px;
     font-weight: bold;
+    cursor: pointer;
 }
 
 .small-modal-container {
@@ -563,6 +567,16 @@ tr:hover {
 .control {
   margin-left: 10px;
   margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The default p{} bottom margin (style.css's global rule) throws off vertical
+   centering here -- an asymmetric margin box doesn't center the same as its
+   content does. */
+.control p {
+  margin: 0;
 }
 
 .beta-feature {
@@ -594,6 +608,21 @@ tr:hover {
     margin: 0px;
     color: #444;
     margin-bottom: auto;
+}
+
+/* Sticks to the bottom of the (scrollable) navbar without needing to restructure
+   it into flexbox -- position:sticky respects the existing float-based layout of
+   everything above it. Background matches #navbar so scrolled-past nav items
+   don't show through underneath it. */
+#uptime-footer {
+    position: sticky;
+    bottom: 0;
+    clear: both;
+    background-color: #4CAF50;
+    text-align: center;
+    font-size: 11px;
+    color: #222;
+    padding: 6px 0;
 }
 /* switch */
 

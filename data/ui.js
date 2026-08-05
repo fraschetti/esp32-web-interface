@@ -70,6 +70,11 @@ var ui = {
 	favoriteSpotValuesCookieName: 'esp32-favorites',
 	favoritesLiveActive: false,
 	favoritesLiveMaxCount: 9,
+	// Matches the navbar's actual starting width (180px, see #navbar in style.css)
+	// -- toggleNavbar() happened to work before this was set explicitly too, since
+	// undefined is falsy and takes the same branch as false, but that relied on
+	// coincidence rather than saying what's actually true on page load.
+	navbarIsBig: true,
 
 	shrinkNavbar: function() {
 		document.getElementById("navbar").style.width = "80px";
@@ -889,6 +894,7 @@ var ui = {
 		document.getElementById('favorites-section').style.display = hasFavorites ? '' : 'none';
 
 		ui.populateVersion();
+		ui.populateUptime();
 		document.getElementById("paramDownload").href = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(params, null, 2));
 		document.getElementById("spinner-div").style.visibility = "hidden";
 		ui.refreshParamSaveButtonState();
@@ -928,6 +934,39 @@ var ui = {
 		var firmwareVersion = String(paramsCache.get('version'));
 		versionDiv.innerHTML += "firmware : " + firmwareVersion + "<br>";
 		versionDiv.innerHTML += "web : v2.3"
+	},
+
+	/** @brief format a duration in milliseconds as a short "3d 4h" / "12m 5s" style
+	 * string -- picks the two largest non-zero units so it always stays compact
+	 * enough to fit in the navbar regardless of how long the inverter's been up. */
+	formatUptime: function(ms)
+	{
+		var totalSeconds = Math.floor(ms / 1000);
+		var days = Math.floor(totalSeconds / 86400);
+		var hours = Math.floor((totalSeconds % 86400) / 3600);
+		var minutes = Math.floor((totalSeconds % 3600) / 60);
+		var seconds = totalSeconds % 60;
+
+		if (days > 0) return days + 'd ' + hours + 'h';
+		if (hours > 0) return hours + 'h ' + minutes + 'm';
+		if (minutes > 0) return minutes + 'm ' + seconds + 's';
+		return seconds + 's';
+	},
+
+	/** @brief fill out the uptime footer pinned to the bottom of the navbar.
+	 * The "uptime" spot value is reported in centiseconds (ms/10), not
+	 * milliseconds -- see the firmware's systick reporting -- so it's scaled
+	 * back up before formatting. */
+	populateUptime: function()
+	{
+		var uptimeDiv = document.getElementById("uptime-footer");
+		var uptimeCentiseconds = paramsCache.get('uptime');
+		if (uptimeCentiseconds === null || uptimeCentiseconds === undefined)
+		{
+			uptimeDiv.innerHTML = "";
+			return;
+		}
+		uptimeDiv.innerHTML = "uptime : " + ui.formatUptime(uptimeCentiseconds * 10);
 	},
 
 	/** @brief If beta features are visible, hide them. If hidden, show them. */
@@ -1051,11 +1090,17 @@ var ui = {
 		bar.style.display = 'block';
 	},
 
-	/** @brief Show notification bar */
-	showCommunicationErrorBar: function() {
+	/** @brief Show notification bar
+	 * @param failureType 'network' if this device never got a response from the ESP
+	 * itself (e.g. its WiFi moved to a different network), 'stm' if the ESP responded
+	 * but couldn't get anything out of the STM. Defaults to 'stm' since that's the
+	 * more common case and the safer assumption if the type is ever missing. */
+	showCommunicationErrorBar: function(failureType) {
 		var bar = document.getElementById('communication-error-bar');
 		bar.classList.remove('is-connecting');
-		bar.querySelector('p').textContent = 'Communication problem between ESP and STM';
+		bar.querySelector('p').textContent = failureType === 'network'
+			? 'Cannot reach the ESP32. Check that this device is still connected to its WiFi network.'
+			: 'Communication problem between ESP and STM';
 		bar.style.display = 'block';
 	},
 
@@ -1115,6 +1160,7 @@ var ui = {
 			var tbl = document.createElement('table');
 			var tbody = document.createElement('tbody');
 			ui.tableState.statusCells = {};
+			ui.tableState.statusRows = {};
 
 			for (var i = 0; i < rowDefs.length; i++)
 			{
@@ -1126,6 +1172,7 @@ var ui = {
 				tr.appendChild(valueTd);
 				tbody.appendChild(tr);
 				ui.tableState.statusCells[rowDefs[i][0]] = valueTd;
+				ui.tableState.statusRows[rowDefs[i][0]] = tr;
 			}
 
 			tbl.appendChild(tbody);
@@ -1137,6 +1184,13 @@ var ui = {
 		for (var key in values)
 		{
 			var cell = ui.tableState.statusCells[key];
+			var row = ui.tableState.statusRows[key];
+			if (values[key] === undefined || values[key] === null)
+			{
+				row.style.display = 'none';
+				continue;
+			}
+			row.style.display = '';
 			var text = String(values[key]);
 			if (cell.textContent !== text)
 				cell.textContent = text;
@@ -1174,7 +1228,7 @@ var ui = {
 	uploadFirmwareFile: function()
 	{
 		// disable auto updates so as to not interrupt the update process
-		ui.setAutoReload(false);
+		ui.pauseAutoReload();
 
 		modal.emptyModal('small');
 		modal.showModal('small');
@@ -1200,6 +1254,10 @@ var ui = {
 			else {
 				modal.hideModal('small');
 				alert('Error, wrong file type. You must use the "stm32_foc.bin" or "stm32_sine.bin" file to update the firmware');
+				// Rejected before an update actually started, so nothing else will
+				// ever resume auto-reload for this attempt -- do it here instead of
+				// leaving it paused for the rest of the session.
+				ui.resumeAutoReload();
 			}
 			document.getElementById("upload-firmware-bar").innerHTML = "<p>Upload complete</p>";
 			document.getElementById("upload-firmware-bar").style.width = "100%";
@@ -1231,7 +1289,13 @@ var ui = {
 			else
 			{
 				uploadFirmwareBar.innerHTML = "<p>Update Done!</p>";
-				setTimeout(function() { modal.hideModal('small'); ui.refresh(); }, 3000);
+				// Previously just a one-off ui.refresh() -- since that doesn't touch
+				// ui.autoRefreshEnabled, and pauseAutoReload() back in
+				// uploadFirmwareFile() left it false, the recurring 2s poll never
+				// came back on its own after this. resumeAutoReload() restores
+				// whatever it was before the update started; the explicit refresh()
+				// alongside it is just to show the post-update state immediately.
+				setTimeout(function() { modal.hideModal('small'); ui.resumeAutoReload(); ui.refresh(); }, 3000);
 				var xhr=new XMLHttpRequest();
 				xhr.open("DELETE", "/edit?f="+file);
 				xhr.send();
@@ -1299,7 +1363,7 @@ var ui = {
 	performHardReset: function()
 	{
 		// disable automatic refresh while we're resetting
-		ui.setAutoReload(false);
+		ui.pauseAutoReload();
 
 		var resetRequest = new XMLHttpRequest();
 		resetRequest.onload = function()
@@ -1311,8 +1375,9 @@ var ui = {
 			msg += "</div>";
 			modal.appendToModal('small', msg);
 			modal.showModal('small');
-			// turn automatic refresh back on
-			ui.setAutoReload(true);
+			// restore whatever auto-refresh was set to before the reset, rather
+			// than unconditionally forcing it back on
+			ui.resumeAutoReload();
 		};
 		resetRequest.open('GET', '/swd/reset?hard', true);
 		resetRequest.send();
@@ -1495,6 +1560,22 @@ var ui = {
 		}
 		var row = ui.tableState.paramRows[param];
 		if (!row) return;
+
+		// A bitmask param renders as a group of independent checkboxes rather
+		// than a single input/select -- each one needs re-syncing to whichever
+		// bit it represents, not just the first checkbox found.
+		var bitmaskGroup = row.querySelector('.bitmask-group');
+		if (bitmaskGroup)
+		{
+			var checkboxes = bitmaskGroup.querySelectorAll('input[type=checkbox]');
+			for (var i = 0; i < checkboxes.length; i++)
+			{
+				var bit = Number(checkboxes[i].getAttribute('data-bit'));
+				checkboxes[i].checked = !!(value & bit);
+			}
+			return;
+		}
+
 		var input = row.querySelector('input, select');
 		if (!input) return;
 		if (input.tagName === 'SELECT') {
@@ -1838,7 +1919,7 @@ var ui = {
 						console.log("Found updates in the parameter database");
 						// Show modal asking if params should be updated
 						modal.emptyModal('small');
-						msg = "<p>A new version of the parameter set you are subscribed to in the Parameter Database is available. ";
+						var msg = "<p>A new version of the parameter set you are subscribed to in the Parameter Database is available. ";
 						msg += "Would you like to apply this update to the inverter?</p>";
 						msg += "<div style=\"display:flex\">";
 						msg += "<button onclick=\"ui.parameterDatabaseApplyUpdates();\"><img src=\"/icon-check-circle.png\">Apply</button>";
