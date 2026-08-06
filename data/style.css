@@ -23,6 +23,19 @@
     scrollbar-width: none;
 }
 
+/* The browser's own [hidden]{display:none} rule lives in the user-agent
+   stylesheet, which any author rule that also sets display (.control's
+   display:flex, .beta-feature's display:none-but-unconditional, etc.)
+   silently overrides regardless of source order -- author origin always
+   beats user-agent origin. Without this, toggling the hidden property
+   updates the attribute but has no visible effect. !important is the
+   correct tool here: it's reinforcing the same "hidden means hidden"
+   guarantee the browser already intends, just from the author's side of
+   the cascade so it actually wins. */
+[hidden] {
+    display: none !important;
+}
+
 a {
     text-decoration: none;
     color: #4CAF50;
@@ -583,9 +596,13 @@ tr:hover {
   margin: 0;
 }
 
-.beta-feature {
-    display: none;
-}
+/* No .beta-feature{display:none} here on purpose -- every .beta-feature
+   element already carries the hidden attribute directly in its markup, and
+   an unconditional display:none on the class would fight the [hidden]
+   toggle in toggleBetaFeaturesVisibility(): removing hidden wouldn't ever
+   make it visible again, since this class-level rule doesn't care whether
+   hidden is present. The [hidden]{display:none!important} rule above is
+   the only thing that needs to hide these. */
 /* version */
 
 #version {
