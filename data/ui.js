@@ -342,7 +342,13 @@ var ui = {
 
 				var samples = values[name];
 				var latest = samples[samples.length - 1];
-				var text = String(latest);
+				// getValues() only ever returns raw numbers -- "get"/"stream" have no
+				// way to convey an enum label on the wire -- so resolve it the same
+				// way the normal (non-live) table does, through the cached "json"
+				// dump's enum definition. Without this, an enum favorite (version,
+				// opmode, status, ...) showed its raw numeric key here while the
+				// same field elsewhere on the page showed the real label.
+				var text = paramsCache.resolveEnumLabel(name, latest);
 				if (row._cellContent[1] !== text)
 				{
 					row.cells[1].innerHTML = text;

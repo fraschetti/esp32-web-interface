@@ -65,6 +65,27 @@ var paramsCache = {
       return null;
     },
 
+    /** @brief same enum-resolution logic as get() above, but against an
+     * arbitrary given value rather than the cached one -- for callers that
+     * fetched a fresh number themselves (e.g. ui.acquireFavoritesLive(),
+     * via inverter.getValues()'s "get"/"stream" commands, which only ever
+     * return raw numbers on the wire, never the enum label -- that mapping
+     * only exists in the cached "json" dump's per-param `enums`, so a live
+     * numeric update still needs to be resolved through it to show the same
+     * text the normal (non-live) table would). Returns rawValue itself,
+     * stringified, if this name isn't a cached enum param at all (a plain
+     * numeric spot value, or a name paramsCache doesn't know about). */
+    resolveEnumLabel: function(name, rawValue) {
+      var entry = paramsCache.data && paramsCache.data[name];
+      if (!entry || !entry.enums) return String(rawValue);
+      if (entry.enums[rawValue] !== undefined) return entry.enums[rawValue];
+      var active = [];
+      for (var key in entry.enums) {
+        if (rawValue & key) active.push(entry.enums[key]);
+      }
+      return active.length ? active.join('|') : String(rawValue);
+    },
+
     getEntry: function(name) {
       return paramsCache.data[name];
     },
