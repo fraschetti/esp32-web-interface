@@ -87,7 +87,7 @@ var ui = {
 		// hide toggles, version box
 		var itemsToHideOnSmallScreen = document.getElementsByClassName("small-screen-hide");
 		for ( let i = 0; i < itemsToHideOnSmallScreen.length; i++ ) {
-			itemsToHideOnSmallScreen[i].style.display = "none";
+			itemsToHideOnSmallScreen[i].hidden = true;
 		}
 	},
 
@@ -102,7 +102,7 @@ var ui = {
 		// show toggles, version box
 		var itemsToShowOnBigScreen = document.getElementsByClassName("small-screen-hide");
 		for ( let i = 0; i < itemsToShowOnBigScreen.length; i++ ) {
-			itemsToShowOnBigScreen[i].style.display = "block";
+			itemsToShowOnBigScreen[i].hidden = false;
 		}
 	},
 	

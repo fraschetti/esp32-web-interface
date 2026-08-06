@@ -570,6 +570,10 @@ tr:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  /* .tablink above is float:left at 100% width, leaving no room beside it --
+     without clearing that float, this collapses to 0 width instead of
+     dropping below it (same reason #uptime-footer clears below). */
+  clear: both;
 }
 
 /* The default p{} bottom margin (style.css's global rule) throws off vertical
