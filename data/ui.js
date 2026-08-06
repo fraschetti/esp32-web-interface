@@ -84,16 +84,9 @@ var ui = {
 		var logo = document.getElementById("logo");
 		logo.style.width = "80px";
 		logo.style.height = "50px";
-		// buttons
-		var buttons = document.getElementsByClassName("buttonimg");
-		for ( let i = 0; i < buttons.length; i++ ) {
-			console.log("button ", i, " ", buttons[i]);
-			buttons[i].style.width = "60px";
-		}
 		// hide toggles, version box
 		var itemsToHideOnSmallScreen = document.getElementsByClassName("small-screen-hide");
 		for ( let i = 0; i < itemsToHideOnSmallScreen.length; i++ ) {
-			console.log("item ", i, " ", itemsToHideOnSmallScreen[i]);
 			itemsToHideOnSmallScreen[i].style.display = "none";
 		}
 	},
@@ -106,11 +99,6 @@ var ui = {
 		var logo = document.getElementById("logo");
 		logo.style.width = "180px";
 		logo.style.height = "100px";
-		// buttons
-		var buttons = document.getElementsByClassName("buttonimg");
-		for ( let i = 0; i < buttons.length; i++ ) {
-			buttons[i].style.width = "24px";
-		}
 		// show toggles, version box
 		var itemsToShowOnBigScreen = document.getElementsByClassName("small-screen-hide");
 		for ( let i = 0; i < itemsToShowOnBigScreen.length; i++ ) {
