@@ -112,6 +112,23 @@ var inverter = {
 
 	firmwareVersion: 0,
 
+	// The ESP's HTTP server handles one request at a time (it blocks on the
+	// UART round-trip to the STM while servicing each one) -- but every poller
+	// (the 2s auto-refresh, favorites-live, plot, the data logger) fires its
+	// own independent XMLHttpRequest with no coordination between them. Mode
+	// switches like pauseAutoReload() only cancel the *next* scheduled tick;
+	// a request already in flight at that moment keeps running regardless,
+	// and can end up contending with whatever fast poller just started for
+	// the ESP's single-threaded server. That contention is enough to blow
+	// past the request's own 5s client-side timeout, which -- for the "json"
+	// command specifically -- surfaces as the red "communication problem"
+	// banner even though the fast poller is working fine. Queuing every
+	// sendCmd() call here, one in flight at a time, removes the contention
+	// at its source rather than requiring every caller to individually
+	// coordinate with every other possible concurrent caller.
+	_requestQueue: [],
+	_activeXhr: null,
+
 	// This project's docstrings.js (name + per-option tooltips) is written and
 	// verified specifically against stm32-sine/stm32-sine-FOC -- but this same
 	// UI is also used against several sibling firmwares from the same author
@@ -126,22 +143,41 @@ var inverter = {
 	// "probably fine" -- see below.
 	isSineFirmwareFamily: false,
 
-	/** @brief send a command to the inverter */
+	/** @brief send a command to the inverter. Queued rather than fired
+	 * immediately -- see _requestQueue's comment above -- so this may not hit
+	 * the wire until any earlier-queued command has finished. */
 	sendCmd: function(cmd, replyFunc, repeat)
 	{
-		var xmlhttp=new XMLHttpRequest();
+		inverter._requestQueue.push({cmd: cmd, replyFunc: replyFunc, repeat: repeat});
+		inverter._pump();
+	},
+
+	/** @brief internal to sendCmd() -- dispatches the next queued command, if
+	 * none is already in flight. Every dispatch path (success, transport
+	 * error/timeout, cancellation) must call this again once it's done so the
+	 * queue keeps draining. */
+	_pump: function()
+	{
+		if (inverter._activeXhr || inverter._requestQueue.length === 0) return;
+
+		var next = inverter._requestQueue.shift();
+		var xmlhttp = new XMLHttpRequest();
+		inverter._activeXhr = xmlhttp;
+
 		// Encoded because cmd can be raw user input (the dashboard command box) --
 		// unencoded, a stray &, #, or % would corrupt the query string. The
 		// server side decodes it back automatically, so this round-trips fine
 		// for the space-containing commands other callers already send (e.g.
 		// "set param value").
-		var req = "/cmd?cmd=" + encodeURIComponent(cmd);
+		var req = "/cmd?cmd=" + encodeURIComponent(next.cmd);
 
 		xmlhttp.onload = function()
 		{
+			inverter._activeXhr = null;
 			// A response arrived at all -- the ESP itself is reachable, so any
 			// failure to parse it below is on the ESP<->STM link, not the browser<->ESP one.
-			if (replyFunc) replyFunc(this.responseText, false);
+			if (next.replyFunc) next.replyFunc(this.responseText, false);
+			inverter._pump();
 		}
 
 		// Without these, a request that never completes (e.g. board unreachable)
@@ -152,16 +188,38 @@ var inverter = {
 		// that it can't reach the STM.
 		xmlhttp.onerror = function()
 		{
-			if (replyFunc) replyFunc("", true);
+			inverter._activeXhr = null;
+			if (next.replyFunc) next.replyFunc("", true);
+			inverter._pump();
 		}
 		xmlhttp.ontimeout = xmlhttp.onerror;
 		xmlhttp.timeout = 5000;
 
-		if (repeat)
-			req += "&repeat=" + repeat;
+		if (next.repeat)
+			req += "&repeat=" + next.repeat;
 
 		xmlhttp.open("GET", req, true);
 		xmlhttp.send();
+	},
+
+	/** @brief discard every not-yet-started queued command, and abort whichever
+	 * one is currently in flight (if any) -- without invoking its replyFunc, so
+	 * a discarded command can't still trip a retry-then-error-bar path (e.g.
+	 * _fetchParamList's) for a poll nobody's waiting on anymore. For a caller
+	 * (pauseAutoReload) that's about to hand the inverter's undivided attention
+	 * to a fast poller -- see _requestQueue's comment for why this needs to
+	 * happen immediately rather than just letting the stale request run its
+	 * course in the background. */
+	cancelPending: function()
+	{
+		inverter._requestQueue = [];
+		if (inverter._activeXhr)
+		{
+			var xhr = inverter._activeXhr;
+			inverter._activeXhr = null;
+			xhr.onload = xhr.onerror = xhr.ontimeout = null;
+			xhr.abort();
+		}
 	},
 
 	/** @brief get the params from the inverter */

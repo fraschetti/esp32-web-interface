@@ -992,6 +992,15 @@ var ui = {
       else {
         autoReloadCheckbox.checked = false;
         ui.refreshInFlight = false;
+        // clearTimeout() above only stops the *next* scheduled tick -- a
+        // request already in flight from the current one (e.g. the "json"
+        // dump this same refresh cycle kicked off) keeps running regardless,
+        // and can end up contending with whatever fast poller (favorites-live,
+        // plot) is about to start firing its own requests. Left alone, that
+        // contention can be enough for the stale request to blow past its own
+        // timeout and surface a false "communication problem" error despite
+        // the fast poller working fine. See inverter.cancelPending()'s comment.
+        inverter.cancelPending();
       }
 	},
 
