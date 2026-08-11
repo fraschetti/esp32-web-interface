@@ -85,6 +85,14 @@
 const char* host = "inverter";
 bool fastUart = false;
 bool fastUartAvailable = true;
+
+// Consecutive sendCommand() calls (in handleCommand() only) whose echo came
+// back empty/mismatched -- i.e. the link looks broken at the current baud,
+// not just "this particular command had nothing to report". Reset to 0 on
+// any good echo. See handleCommand()'s use of COMM_FAILURE_THRESHOLD.
+uint8_t consecutiveCommFailures = 0;
+const uint8_t COMM_FAILURE_THRESHOLD = 3;
+
 char uartMessBuff[UART_MESSBUF_SIZE];
 
 // Deferred AP reconfiguration: applying WiFi.softAP() immediately deauthenticates
@@ -366,6 +374,30 @@ String formatBytes(uint64_t bytes){
 const char* CACHE_VERSION_PATH = "/.cache-version";
 const char* CACHE_VERSION_PLACEHOLDER = "__CACHE_VERSION__";
 
+// index.html has 54 occurrences of CACHE_VERSION_PLACEHOLDER (one per local
+// asset URL) -- re-reading the file and substituting all of them on every
+// single request was real, avoidable work. Cached here instead, and only
+// regenerated when bumpCacheVersion() says something actually changed (it
+// invalidates this directly) or on a cache miss in handleFileRead(). Also
+// regenerated once at boot (see setup()) so the first request doesn't pay
+// the miss cost either.
+String indexHtmlCache;
+bool indexHtmlCacheValid = false;
+
+// Best-effort: on failure (SPIFFS not ready yet, missing file), simply
+// leaves indexHtmlCacheValid false rather than erroring -- callers already
+// treat "not cached yet" as the trigger to retry later (handleFileRead()'s
+// on-demand fallback, or just staying uncached until the next real change).
+void regenerateIndexHtmlCache(){
+  File file = SPIFFS.open("/index.html", "r");
+  if(!file) return;
+  String html = file.readString();
+  file.close();
+  html.replace(CACHE_VERSION_PLACEHOLDER, readCacheVersion());
+  indexHtmlCache = html;
+  indexHtmlCacheValid = true;
+}
+
 // Format is "<digits>_v<digits>" -- checks the whole shape, not just "is it present",
 // since SPIFFS writes aren't atomic and a power loss mid-write to this file could
 // leave it non-empty but truncated/garbled rather than cleanly missing.
@@ -422,6 +454,10 @@ void bumpCacheVersion(){
     f.print(epochPart + "_v" + String(n));
     f.close();
   }
+  // Every caller of bumpCacheVersion() represents a file changing, and the
+  // cached index.html has the version baked into all 54 of its asset URLs --
+  // any file change (not just index.html itself) makes that stale.
+  indexHtmlCacheValid = false;
 }
 
 String getContentType(String filename){
@@ -457,20 +493,19 @@ bool handleFileRead(String path){
 
   // index.html carries a __CACHE_VERSION__ placeholder in its asset URLs rather
   // than a value baked in at build time, since files can also change at runtime
-  // via /edit -- so it's never raw-streamed, always read and substituted fresh.
-  // Loaded whole rather than streamed line-by-line (contrast esp8266-web-interface,
-  // which streams this specifically to avoid one ~20KB+ heap allocation on its
-  // much smaller, more fragmentation-prone heap): ESP32 has enough headroom that
-  // the simpler approach is worth it here, and it sidesteps a footgun the
-  // streamed version has for free -- it'd silently stop finding the placeholder
-  // if it were ever split across a line break, since that version only searches
-  // one line at a time.
+  // via /edit -- so it can't be raw-streamed straight from SPIFFS like other
+  // static assets. Loaded whole rather than streamed line-by-line (contrast
+  // esp8266-web-interface, which streams this specifically to avoid one
+  // ~20KB+ heap allocation on its much smaller, more fragmentation-prone
+  // heap): ESP32 has enough headroom that the simpler approach is worth it
+  // here, and it sidesteps a footgun the streamed version has for free --
+  // it'd silently stop finding the placeholder if it were ever split across
+  // a line break, since that version only searches one line at a time.
+  // See regenerateIndexHtmlCache()/indexHtmlCacheValid -- the substituted
+  // result is cached rather than redone on every request.
   if(filename == "index.html"){
-    File file = SPIFFS.open(path, "r");
-    if(!file) return false;
-    String html = file.readString();
-    file.close();
-    html.replace(CACHE_VERSION_PLACEHOLDER, readCacheVersion());
+    if(!indexHtmlCacheValid) regenerateIndexHtmlCache();
+    if(!indexHtmlCacheValid) return false;
 
     // Chunked rather than a single length-explicit send() -- see the matching
     // fix/explanation in handleCommand() above. Lower-frequency exposure here
@@ -478,9 +513,9 @@ bool handleFileRead(String path){
     // chunked framing risk applies to any response, not just this one.
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, contentType, "");
-    for (size_t offset = 0; offset < html.length(); offset += CHUNKED_SEND_BATCH_SIZE)
+    for (size_t offset = 0; offset < indexHtmlCache.length(); offset += CHUNKED_SEND_BATCH_SIZE)
     {
-      server.sendContent(html.substring(offset, offset + CHUNKED_SEND_BATCH_SIZE));
+      server.sendContent(indexHtmlCache.substring(offset, offset + CHUNKED_SEND_BATCH_SIZE));
     }
     server.sendContent("");
     return true;
@@ -614,13 +649,15 @@ void handleSdCardDeleteAll() {
       if (haveSDCard) {
         root = SD_MMC.open("/");
         while(file = root.openNextFile())
-        { 
+        {
           String filename = file.name();
           if(SD_MMC.remove("/" + filename))
             DBG_OUTPUT_PORT.println("Deleted file: " + filename);
           else
             DBG_OUTPUT_PORT.println("Couldn't delete: " + filename);
+          file.close();
           }
+        root.close();
       }
     }
 
@@ -639,21 +676,34 @@ void handleSdCardList() {
     return;
   }
   if(!root.isDirectory()){
+    root.close();
     server.send(200, "text/json", "{\"error\": \"Root is not a directory\"}");
     return;
   }
   File sdFile = root.openNextFile();
   String output = "[";
+  // See the matching comment in handleCommand() -- same String::concat()
+  // growth-strategy issue, same fix. Up to 200 filenames here, so a smaller
+  // upfront reserve than handleCommand()'s is enough to avoid the same
+  // per-iteration realloc-and-copy pattern.
+  output.reserve(8192);
   int count = 0;
   while(sdFile && count < 200){
     if (output != "[") output += ',';
     output += "\"";
     output += String(sdFile.name());
     output += "\"";
+    sdFile.close();
     sdFile = root.openNextFile();
 
     count++;
   }
+  // If the loop stopped because count hit the 200 cap rather than the file
+  // list being exhausted, the file already fetched for the next iteration
+  // (that never happened) is still open -- close() on an already-invalid
+  // File (the list-exhausted case) is a safe no-op.
+  sdFile.close();
+  root.close();
   output += "]";
   server.send(200, "text/json", output);
   return;
@@ -666,9 +716,17 @@ void handleFileList() {
   //DBG_OUTPUT_PORT.println("handleFileList: " + path);
   File root = SPIFFS.open(path);
   String output = "[";
+  // See the matching comment in handleCommand() -- same String::concat()
+  // growth-strategy issue, same fix. No hard cap on file count here (unlike
+  // handleSdCardList()'s 200), so this only covers the common case well;
+  // still strictly better than reserving nothing.
+  output.reserve(4096);
 
   if(!root){
-    //DBG_OUTPUT_PORT.print("- failed to open directory");
+    // Previously returned with no response at all here, leaving the client
+    // hanging/timing out instead of getting a clean error -- same failure
+    // handleSdCardList() already reports properly.
+    server.send(200, "text/json", "{\"error\": \"Failed to open directory\"}");
     return;
   }
 
@@ -681,9 +739,11 @@ void handleFileList() {
     output += "\",\"name\":\"";
     output += String(file.name());
     output += "\"}";
+    file.close();
     file = root.openNextFile();
   }
-  
+  root.close();
+
   output += "]";
   server.send(200, "text/json", output);
 }
@@ -700,14 +760,20 @@ void handleFileList() {
 //   Inverter.readStringUntil('\n'); //consume echo  
 // }
 
-void uart_readUntill(char val)
+// Reads bytes until '\n' or the read times out, returning what was read (not
+// including the terminator). Needed wherever the actual line content matters
+// (the command echo, and the response line(s) following it) -- unlike a
+// plain discard-to-terminator read, which is fine when nothing needs to
+// inspect what was skipped.
+String uart_readLine()
 {
-  int retVal;
-  do
+  String line;
+  char c;
+  while (uart_read_bytes(INVERTER_PORT, &c, 1, UART_TIMEOUT) > 0 && c != '\n')
   {
-    retVal = uart_read_bytes(INVERTER_PORT, uartMessBuff, 1, UART_TIMEOUT);
+    if (line.length() < UART_MESSBUF_SIZE) line += c;
   }
-  while((retVal>0) && (uartMessBuff[0] != val));
+  return line;
 }
 
 bool uart_readStartsWith(const char *val)
@@ -726,7 +792,14 @@ bool uart_readStartsWith(const char *val)
 
 
 
-static void sendCommand(String cmd)
+// Returns the echoed command line (PROTOCOL.md: "Commands must be echoed
+// back") -- confirmed unconditional and ahead of any command dispatch
+// directly in libopeninv's Terminal::Run() (the shared UART-terminal library
+// stm32-sine and its siblings use). On a healthy link at the current baud
+// this equals cmd exactly; empty (timeout) or anything else indicates the
+// link is broken/mismatched right now, independent of whatever response
+// follows.
+static String sendCommand(String cmd)
 {
   DBG_OUTPUT_PORT.println("Sending '" + cmd + "' to inverter");
   //Inverter.print("\n");
@@ -739,8 +812,9 @@ static void sendCommand(String cmd)
   uart_write_bytes(INVERTER_PORT, cmd.c_str(), cmd.length());
   //Inverter.print("\n");
   uart_write_bytes(INVERTER_PORT, "\n", 1);
-  //Inverter.readStringUntil('\n'); //consume echo  
-  uart_readUntill('\n');
+  String echo = uart_readLine();
+  echo.trim();
+  return echo;
 }
 
 static void handleCommand() {
@@ -755,6 +829,14 @@ static void handleCommand() {
   char buffer[255];
   size_t len = 0;
   String output;
+  // String::concat() (used below in the read loop) only ever grows the
+  // underlying buffer to the exact new size plus ~16 bytes of fixed slack
+  // (confirmed directly in arduino-esp32's WString.cpp) -- without a single
+  // upfront reserve(), a response this size (cmd=json commonly reaches
+  // ~18KB) means a full realloc-and-copy of everything accumulated so far
+  // on nearly every one of the ~255-byte reads below, repeated every time
+  // this endpoint is polled (every 2s while the dashboard is open).
+  output.reserve(20000);
 
   if (server.hasArg("repeat"))
     repeat = server.arg("repeat").toInt();
@@ -762,11 +844,86 @@ static void handleCommand() {
   if (!fastUart && fastUartAvailable)
   {
     sendCommand("fastuart");
-    uart_set_baudrate(INVERTER_PORT, 921600);
-    fastUart = true;
+    // Response format differs across openinverter firmware versions --
+    // confirmed directly in jsphuebner/libopeninv (the shared UART-terminal
+    // library stm32-sine and its siblings use): current versions'
+    // Terminal::FastUart() sends "\nOK\r\n" -- a leading blank line before
+    // OK -- while older/differently-pinned firmware sends "OK\r\n"
+    // immediately, no leading blank line. Per this project's own
+    // PROTOCOL.md, the only guarantee is the response "must begin OK", so
+    // read one line and only chase a second if more is already waiting --
+    // that way genuine silence (no peer there) resolves in one read, not
+    // two.
+    String response = uart_readLine();
+    response.trim();
+    size_t avail = 0;
+    uart_get_buffered_data_len(INVERTER_PORT, &avail);
+    if (response.length() == 0 && avail > 0)
+    {
+      response = uart_readLine();
+      response.trim();
+    }
+
+    // Firmware that doesn't support fastuart at all responds either
+    // "fastuart not available" (explicitly disabled -- confirmed in
+    // libopeninv's Terminal::FastUart(), gated on its allowFastUart
+    // constructor arg, e.g. stm32-vcu ties this to its RS232 mode) or the
+    // generic "Unknown command sequence" (older firmware that never
+    // registered the command at all, confirmed via the same source --
+    // falls through to the normal unknown-command path). Either means stop
+    // retrying every request. Empty/timeout means the peer just isn't there
+    // yet (e.g. not powered on before the ESP), so fastUart and
+    // fastUartAvailable are both left as-is and the next poll retries the
+    // whole handshake -- that's what makes this boot-order independent.
+    if (response.startsWith("OK"))
+    {
+      uart_set_baudrate(INVERTER_PORT, 921600);
+      fastUart = true;
+      consecutiveCommFailures = 0;
+    }
+    else if (response.startsWith("fastuart not available") || response.startsWith("Unknown command sequence"))
+    {
+      fastUartAvailable = false;
+    }
   }
 
-  sendCommand(cmd);
+  String echo = sendCommand(cmd);
+  if (echo == cmd)
+  {
+    consecutiveCommFailures = 0;
+  }
+  else if (fastUart && ++consecutiveCommFailures >= COMM_FAILURE_THRESHOLD)
+  {
+    // The link looked fine at handshake time but has now gone quiet/garbled
+    // for several requests in a row -- e.g. the inverter/simulator lost
+    // power or rebooted mid-session. Drop back to the default baud so the
+    // *next* request re-runs the handshake above, instead of continuing to
+    // talk at a baud rate the peer may no longer be listening at. A single
+    // bad echo isn't enough on its own -- that's as likely to be one-off
+    // line noise (or the peer legitimately still finishing its previous
+    // response -- libopeninv's Terminal::Run() disables its UART receiver
+    // while processing a command, per its own "Do not accept a new command
+    // while processing the current one" comment, so a command sent too
+    // soon after a slow response is silently dropped there, not queued) as
+    // an actual break, and re-handshaking costs a couple of round trips
+    // that aren't worth paying for a false alarm.
+    uart_set_baudrate(INVERTER_PORT, 115200);
+    fastUart = false;
+    consecutiveCommFailures = 0;
+  }
+
+  // Serial.readBytes()/uart_read_bytes() resets its own internal timeout on
+  // every byte received, so this loop's "keep reading as long as data keeps
+  // arriving" condition (len > 0) has no ceiling of its own -- correct for
+  // draining a large, slow-but-genuine reply without giving up early, but
+  // the same property means a link that never quite goes silent could keep
+  // this loop, and the HTTP request, running forever. Cap total elapsed
+  // time generously rather than removing the per-byte "still receiving"
+  // check -- ~18KB at even the slower 115200 baud is under 2s, and this
+  // needs margin above that to also cover a large `repeat` count's multiple
+  // exchanges, not just a single json dump.
+  const unsigned long replyTimeoutMs = 10000;
+  unsigned long replyStart = millis();
   do {
     memset(buffer,0,sizeof(buffer));
     //len = Inverter.readBytes(buffer, sizeof(buffer) - 1);
@@ -781,7 +938,7 @@ static void handleCommand() {
       //Inverter.readBytes(buffer, 1); //consume "!"
       uart_read_bytes(INVERTER_PORT, buffer, 1, UART_TIMEOUT);
     }
-  } while (len > 0);
+  } while (len > 0 && millis() - replyStart < replyTimeoutMs);
   DBG_OUTPUT_PORT.println(output);
   server.sendHeader("Access-Control-Allow-Origin","*");
 
@@ -862,6 +1019,12 @@ static void handleUpdate()
 
   int step = server.arg("step").toInt();
   File file = SPIFFS.open(server.arg("file"), "r");
+  // Without this, a bad/missing "file" argument silently proceeds: an
+  // invalid File returns 0 from size()/readBytes(), and the padding loop
+  // below (step != -1 branch) fills the entire page buffer with 0xFF --
+  // transmitting a blank filler page to the inverter's firmware bootloader
+  // instead of failing with an error.
+  if(!file) {server.send(500, "text/plain", "FILE NOT FOUND"); return;}
   uint8_t pages = (file.size() + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES;
   String message;
 
@@ -1108,6 +1271,11 @@ void setup(void){
       server.send(404, "text/plain", "FileNotFound");
     }
   });
+
+  // Best-effort: primes the index.html cache so the first request doesn't
+  // pay the miss cost either. If this fails for any reason, handleFileRead()
+  // just regenerates it on-demand on the first request instead.
+  regenerateIndexHtmlCache();
 
   server.begin();
 
