@@ -46,6 +46,7 @@
 #include <WebServer.h>
 #include <HTTPUpdateServer.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <ArduinoOTA.h>
 #include <FS.h>
 #include <Ticker.h>
@@ -67,6 +68,13 @@
 #define RESERVED_SD_SPACE 2000000000
 #define SDIO_BUFFER_SIZE 16384
 #define FLUSH_WRITES 60 //flush file every 60 blocks
+
+// Chunk size for chunked-transfer-encoding HTTP responses (handleFileRead()'s
+// index.html path, handleCommand()). 1024 was under typical TCP MSS (~1460),
+// meaning more packets and more heap-allocated String substrings than
+// necessary for a given amount of data; ESP32 has the RAM headroom to batch
+// larger without issue.
+#define CHUNKED_SEND_BATCH_SIZE 4096
 
 #define MAX_SD_FILES 200
 
@@ -91,6 +99,37 @@ String pendingApPW;
 unsigned long pendingApChangeAtMillis = 0;
 #define AP_CHANGE_DELAY_MS 2500UL
 
+// Unlike STA credentials, AP config isn't restored by the WiFi driver on its
+// own -- confirmed both on real hardware here and by upstream reports
+// (espressif/arduino-esp32) that this is expected ESP32 behaviour, not a bug.
+// A user-chosen AP name/password would otherwise be lost on every reboot, so
+// it's saved explicitly here (NVS via Preferences, separate from -- and more
+// reliable than -- the WiFi driver's own internal storage) and re-applied at
+// boot in place of the MAC-derived default.
+#define AP_PREFS_NAMESPACE "wifiap"
+#define AP_PREFS_SSID_KEY "ssid"
+#define AP_PREFS_PW_KEY "pw"
+
+void saveApCredentials(const String& ssid, const String& pw)
+{
+  Preferences prefs;
+  prefs.begin(AP_PREFS_NAMESPACE, false);
+  prefs.putString(AP_PREFS_SSID_KEY, ssid);
+  prefs.putString(AP_PREFS_PW_KEY, pw);
+  prefs.end();
+}
+
+// Returns true and fills ssid/pw if a previously-saved custom AP name exists.
+bool loadApCredentials(String& ssid, String& pw)
+{
+  Preferences prefs;
+  prefs.begin(AP_PREFS_NAMESPACE, true);
+  ssid = prefs.getString(AP_PREFS_SSID_KEY, "");
+  pw = prefs.getString(AP_PREFS_PW_KEY, "");
+  prefs.end();
+  return ssid.length() > 0;
+}
+
 WebServer server(80);
 HTTPUpdateServer updater;
 //holds the current upload
@@ -114,6 +153,93 @@ uint16_t indexSDIObuffer = 0;
 uint16_t blockCountSD = 0;
 File dataFile;
 int startLogAttempt = 0;
+
+// RTC and SD_MMC are both optional peripherals that may not be physically
+// present, and neither is needed synchronously right after setup() returns --
+// haveRTC/haveSDCard are only ever consumed later, from loop() or on-demand
+// web requests. SD_MMC.begin() in particular can hang indefinitely with no
+// card inserted (confirmed on at least one board/ESP-IDF combination), which
+// would otherwise block WiFi and the web server from ever starting; RTC init
+// hasn't been observed to hang the same way, but is treated the same way on
+// general principle -- a missing/misbehaving peripheral shouldn't be able to
+// hold up boot at all. Both run in background tasks, supervised by
+// peripheralInitTask() below, which setup() fires and forgets: it never waits
+// on either one. Each gets its own bounded timeout and, like the single
+// blocking calls this replaces, neither retries after that -- if a task
+// hasn't finished by its deadline, it's force-deleted rather than left
+// running forever, and the corresponding have* flag just stays false for the
+// rest of this boot. Killing a task mid-call is only safe here because
+// nothing else touches that peripheral for the remainder of the session in
+// that case, so there's no leftover driver/mutex state anything could later
+// trip over.
+#define RTC_INIT_TIMEOUT_MS 2000UL
+#define SD_MMC_INIT_TIMEOUT_MS 5000UL
+volatile bool rtcInitDone = false;
+volatile bool sdMmcInitDone = false;
+
+static void rtcInitTask(void *param)
+{
+  if (ext_rtc.begin())
+  {
+    haveRTC = true;
+    DBG_OUTPUT_PORT.println("External RTC found");
+    if (! ext_rtc.initialized() || ext_rtc.lostPower())
+    {
+      DBG_OUTPUT_PORT.println("RTC is NOT initialized, setting to build time");
+      ext_rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    }
+
+    ext_rtc.start();
+    DateTime now = ext_rtc.now();
+    int_rtc.setTime(now.unixtime());
+  }
+  else
+    DBG_OUTPUT_PORT.println("No RTC found, defaulting to sequential file names");
+  rtcInitDone = true;
+  vTaskDelete(NULL);
+}
+
+static void sdMmcInitTask(void *param)
+{
+  if (SD_MMC.begin()) {
+    DBG_OUTPUT_PORT.println("Started SD_MMC");
+    haveSDCard = true;
+  }
+  else
+    DBG_OUTPUT_PORT.println("Couldn't start SD_MMC");
+  sdMmcInitDone = true;
+  vTaskDelete(NULL);
+}
+
+static void peripheralInitTask(void *param)
+{
+  TaskHandle_t rtcTaskHandle = NULL;
+  TaskHandle_t sdMmcTaskHandle = NULL;
+  xTaskCreate(rtcInitTask, "rtcInit", 4096, NULL, 1, &rtcTaskHandle);
+  xTaskCreate(sdMmcInitTask, "sdMmcInit", 8192, NULL, 1, &sdMmcTaskHandle);
+
+  // "Settled" = either finished normally or hit its own timeout and got
+  // force-deleted below -- either way, nothing left to watch for that one.
+  bool rtcSettled = false, sdMmcSettled = false;
+  for (unsigned long waited = 0; !(rtcSettled && sdMmcSettled); waited += 100) {
+    delay(100);
+    if (!rtcSettled && (rtcInitDone || waited >= RTC_INIT_TIMEOUT_MS)) {
+      if (!rtcInitDone) {
+        DBG_OUTPUT_PORT.println("RTC init timed out, abandoning until reboot");
+        vTaskDelete(rtcTaskHandle);
+      }
+      rtcSettled = true;
+    }
+    if (!sdMmcSettled && (sdMmcInitDone || waited >= SD_MMC_INIT_TIMEOUT_MS)) {
+      if (!sdMmcInitDone) {
+        DBG_OUTPUT_PORT.println("SD_MMC init timed out, abandoning until reboot");
+        vTaskDelete(sdMmcTaskHandle);
+      }
+      sdMmcSettled = true;
+    }
+  }
+  vTaskDelete(NULL);
+}
 
 bool createNextSDFile()
 {
@@ -318,6 +444,13 @@ String getContentType(String filename){
 
 bool handleFileRead(String path){
   //DBG_OUTPUT_PORT.println("handleFileRead: " + path);
+  // setNoDelay() only has an effect on the client object for the connection
+  // that's actually active right now -- calling it once in setup() (as this
+  // used to) is a no-op, since no client exists yet at that point. Without
+  // TCP_NODELAY, Nagle's algorithm can add tens to hundreds of ms to each of
+  // the chunked writes below and in streamFile(), which is especially costly
+  // here since this function serves every static asset a page load requests.
+  server.client().setNoDelay(1);
   if(path.endsWith("/")) path += "index.html";
   String filename = path.substring(path.lastIndexOf('/') + 1);
   String contentType = getContentType(path);
@@ -345,10 +478,9 @@ bool handleFileRead(String path){
     // chunked framing risk applies to any response, not just this one.
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, contentType, "");
-    const size_t sendBatchSize = 1024;
-    for (size_t offset = 0; offset < html.length(); offset += sendBatchSize)
+    for (size_t offset = 0; offset < html.length(); offset += CHUNKED_SEND_BATCH_SIZE)
     {
-      server.sendContent(html.substring(offset, offset + sendBatchSize));
+      server.sendContent(html.substring(offset, offset + CHUNKED_SEND_BATCH_SIZE));
     }
     server.sendContent("");
     return true;
@@ -612,6 +744,9 @@ static void sendCommand(String cmd)
 }
 
 static void handleCommand() {
+  // See the matching comment in handleFileRead() -- this is the other place
+  // that sends a chunked response, so it benefits from the same fix.
+  server.client().setNoDelay(1);
   const int cmdBufSize = 128;
   if(!server.hasArg("cmd")) {server.send(500, "text/plain", "BAD ARGS"); return;}
 
@@ -673,10 +808,9 @@ static void handleCommand() {
   // Batched (rather than one sendContent() per small UART-sized chunk) purely to
   // avoid one TCP packet per tiny chunk -- all reading is done by this point, so
   // these calls can take however long they take without risking UART data loss.
-  const size_t sendBatchSize = 1024;
-  for (size_t offset = 0; offset < output.length(); offset += sendBatchSize)
+  for (size_t offset = 0; offset < output.length(); offset += CHUNKED_SEND_BATCH_SIZE)
   {
-    server.sendContent(output.substring(offset, offset + sendBatchSize));
+    server.sendContent(output.substring(offset, offset + CHUNKED_SEND_BATCH_SIZE));
   }
 
   // Chunked transfer encoding (CONTENT_LENGTH_UNKNOWN above) needs an explicit
@@ -850,6 +984,7 @@ static void handleWifi()
 
   if (apChanged)
   {
+    saveApCredentials(apSSID, apPW);
     pendingApSSID = apSSID;
     pendingApPW = apPW;
     pendingApChange = true;
@@ -892,35 +1027,11 @@ void setup(void){
   uart_param_config(INVERTER_PORT, &uart_config);
   uart_set_pin(INVERTER_PORT, INVERTER_TX, INVERTER_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
   uart_driver_install(INVERTER_PORT, SDIO_BUFFER_SIZE * 3, 0, 0, NULL, 0); //x3 allows twice card write size to buffer while writes
-  delay(100); 
-  
+  delay(100);
 
-  //check for external RTC and if present use to initialise on-chip RTC
-  if (ext_rtc.begin())
-  {
-    haveRTC = true;
-    DBG_OUTPUT_PORT.println("External RTC found");  
-    if (! ext_rtc.initialized() || ext_rtc.lostPower()) 
-    {
-      DBG_OUTPUT_PORT.println("RTC is NOT initialized, setting to build time");
-      ext_rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-    }
-
-    ext_rtc.start();
-    DateTime now = ext_rtc.now();
-    int_rtc.setTime(now.unixtime());  
-  }
-  else
-    DBG_OUTPUT_PORT.println("No RTC found, defaulting to sequential file names"); 
-
-  //initialise SD card in SDIO mode
-  //if (SD_MMC.begin("/sdcard", true, false, 40000, 5U)) {
-  if (SD_MMC.begin()) {
-    DBG_OUTPUT_PORT.println("Started SD_MMC");    
-    haveSDCard = true;    
-  }
-  else
-    DBG_OUTPUT_PORT.println("Couldn't start SD_MMC");  
+  //RTC and SD card init happen fully in the background -- see
+  //peripheralInitTask() for why setup() doesn't wait on either.
+  xTaskCreate(peripheralInitTask, "periphInit", 4096, NULL, 1, NULL);
 
   //Start SPI Flash file system
   SPIFFS.begin();
@@ -930,6 +1041,26 @@ void setup(void){
     enableWiFiAtBootTime();
   #endif
   WiFi.mode(WIFI_AP_STA);
+  //AP config doesn't survive reboot on its own (unlike STA credentials), so
+  //without this, a board that has never had its AP renamed via /wifi has no
+  //way back in after a power cycle. Use a previously-saved custom name/password
+  //if handleWifi() has ever stored one (see saveApCredentials()); otherwise
+  //fall back to a MAC-derived default so there's always a way in.
+  {
+    String apSSID, apPW;
+    if (loadApCredentials(apSSID, apPW))
+    {
+      WiFi.softAP(apSSID.c_str(), apPW.c_str());
+    }
+    else
+    {
+      uint8_t mac[6];
+      WiFi.macAddress(mac);
+      char defaultApSSID[20];
+      snprintf(defaultApSSID, sizeof(defaultApSSID), "ESP-%02X%02X%02X", mac[3], mac[4], mac[5]);
+      WiFi.softAP(defaultApSSID);
+    }
+  }
   //WiFi.setPhyMode(WIFI_PHY_MODE_11B);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);//25); //dbm
@@ -979,7 +1110,6 @@ void setup(void){
   });
 
   server.begin();
-  server.client().setNoDelay(1);
 
   MDNS.addService("http", "tcp", 80);
 }
