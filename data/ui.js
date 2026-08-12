@@ -18,15 +18,15 @@
  *
  */
 
-// Read the cache-busting version off ui.js's own <script> tag (it's always loaded
-// as a plain synchronous script, so document.currentScript is reliable here) and
-// reuse it for chart.min.js, which is loaded dynamically rather than via a static
-// <script> tag in index.html and so can't carry its own baked-in query string.
-var CACHE_VERSION = (function() {
-	if (typeof document === 'undefined' || !document.currentScript) return '';
-	var match = document.currentScript.src.match(/[?&]v=([^&]+)/);
-	return match ? match[1] : '';
-})();
+// CACHE_VERSION is already a global by the time this runs -- assetloader.js
+// (loaded first, see index.html) declares it at top level before resolving
+// every data-src/data-href element, ui.js's own tag included. Reused below
+// to cache-bust chart.min.js, which is loaded dynamically rather than via a
+// static <script> tag and so can't carry its own baked-in query string. This
+// used to read it back off ui.js's own <script src> (via
+// document.currentScript) instead of relying on a global -- redundant now
+// that assetloader.js already establishes one before any of these scripts
+// run.
 
 var ui = {
 
@@ -1653,11 +1653,11 @@ var ui = {
 		}
 		modal.emptyModal('small');
 		modal.showModal('small');
-		modal.appendToModal('small', 'Setting ' + nextWrite.param + ' to ' + displayValue + "<br>");
+		modal.appendToModal('small', 'Setting ' + modal.escapeHtml(nextWrite.param) + ' to ' + modal.escapeHtml(displayValue) + "<br>");
 		var command = 'set ' + nextWrite.param + ' ' + nextWrite.value;
 		inverter.sendCmd(command, function(reply)
 		{
-			modal.appendToModal('small', reply);
+			modal.appendToModal('small', modal.escapeHtml(reply));
 			if (ui.isCommandSuccessful(reply)) {
 				ui.applyConfirmedParameterValue(nextWrite.param, nextWrite.value);
 			} else {
@@ -1695,7 +1695,7 @@ var ui = {
 				modal.emptyModal('small');
 				var msg = "<p style=\"padding:20px;text-align:center;\">Save failed</p>";
 				modal.appendToModal('small', msg);
-				modal.appendToModal('small', '<p>' + reply + '</p>');
+				modal.appendToModal('small', '<p>' + modal.escapeHtml(reply) + '</p>');
 			}
 		});
     	await sleep(2000);
@@ -1868,7 +1868,7 @@ var ui = {
 		var subscriptionToken = document.getElementById('subscription-token').value;
 
 		modal.emptyModal('large');
-		modal.appendToModal('large', "<p>Applying parameter set " + subscriptionToken);
+		modal.appendToModal('large', "<p>Applying parameter set " + modal.escapeHtml(subscriptionToken));
 
 		// Fetch the parameter set from the Parameter Database
 		ui.parameterDatabaseFetchParameterSet(subscriptionToken,
@@ -2158,10 +2158,23 @@ var ui = {
 		        	// cangain
 					var canGainCell = tr.insertCell(-1);
 		        	canGainCell.innerHTML = param.cangain;
-		        	// delete button
+		        	// delete button -- see populateFileList()'s delete button for why
+		        	// this is built via DOM APIs/addEventListener rather than an
+		        	// onclick="" string with `name` spliced in.
 					var canDeleteCell = tr.insertCell(-1);
-					var cmd = "inverter.canMapping('del', '" + name + "');ui.populateExistingCanMappingTable();";
-		        	canDeleteCell.innerHTML = "<button onclick=\"" + cmd + "\"><img class=\"buttonimg\" src=\"/icon-trash.png\">Delete mapping</button>";
+					var canDeleteButton = document.createElement('button');
+					var canDeleteImg = document.createElement('img');
+					canDeleteImg.className = 'buttonimg';
+					canDeleteImg.src = '/icon-trash.png';
+					canDeleteButton.appendChild(canDeleteImg);
+					canDeleteButton.appendChild(document.createTextNode('Delete mapping'));
+					(function(mappingName) {
+						canDeleteButton.addEventListener('click', function() {
+							inverter.canMapping('del', mappingName);
+							ui.populateExistingCanMappingTable();
+						});
+					})(name);
+					canDeleteCell.appendChild(canDeleteButton);
 				}
 			}
 		});
@@ -2213,9 +2226,26 @@ var ui = {
 				// download button
 				var downloadFileCell = tr.insertCell(-1);
 				downloadFileCell.innerHTML = "<a href=\"/" + files[i]['name'] + "?download&t=" + cacheBuster + "\" download=\"" + files[i]['name'] + "\"><button><img class=\"buttonimg\" src=\"/icon-download.png\">Download File</button></a>";
-				// delete button
+				// delete button -- built via DOM APIs rather than an onclick="" string
+				// with the filename spliced in: a filename containing a ' would break
+				// out of the JS string literal inside that attribute, and HTML-entity
+				// escaping wouldn't fix it (entities decode back to their literal
+				// characters before the browser compiles the attribute as JS). Capturing
+				// the name in a closure via addEventListener sidesteps the problem
+				// entirely instead of trying to escape around it.
 				var deleteFileCell = tr.insertCell(-1);
-				deleteFileCell.innerHTML = "<button onclick=\"ui.showDeleteFileConfirmationModal('" + files[i]['name'] + "');\"><img class=\"buttonimg\" src=\"/icon-trash.png\">Delete File</button>";
+				var deleteFileButton = document.createElement('button');
+				var deleteFileImg = document.createElement('img');
+				deleteFileImg.className = 'buttonimg';
+				deleteFileImg.src = '/icon-trash.png';
+				deleteFileButton.appendChild(deleteFileImg);
+				deleteFileButton.appendChild(document.createTextNode('Delete File'));
+				(function(name) {
+					deleteFileButton.addEventListener('click', function() {
+						ui.showDeleteFileConfirmationModal(name);
+					});
+				})(files[i]['name']);
+				deleteFileCell.appendChild(deleteFileButton);
 			}
 		});
 	},
@@ -2223,12 +2253,21 @@ var ui = {
 	showDeleteFileConfirmationModal: function(filename)
 	{
 		modal.emptyModal('small');
-		var msg = "<p>Are you sure you want to delete file '" + filename + "'?</p>";
+		// filename is plain text content here (escapeHtml() is correct and
+		// sufficient) -- but embedding it directly in the button's onclick=""
+		// below would not be safe even escaped, since a ' in the filename
+		// breaks out of the JS string literal there before HTML-entity
+		// decoding ever comes into play. addEventListener with filename
+		// captured by closure below sidesteps that instead of escaping.
+		var msg = "<p>Are you sure you want to delete file '" + modal.escapeHtml(filename) + "'?</p>";
 		msg += "<div style=\"display:flex\">";
-		msg += "<button onclick=\"ui.deleteFile('/" + filename + "');\"><img class=\"buttonimg\" src=\"/icon-trash.png\">Delete file</button>";
+		msg += "<button id=\"confirm-delete-file-btn\"><img class=\"buttonimg\" src=\"/icon-trash.png\">Delete file</button>";
 		msg += "<button onclick=\"modal.hideModal('small');\"><img class=\"buttonimg\" src=\"/icon-x-square.png\">Cancel</button>";
 		msg += "</div>";
 		modal.appendToModal('small', msg);
+		document.getElementById('confirm-delete-file-btn').addEventListener('click', function() {
+			ui.deleteFile('/' + filename);
+		});
 		modal.showModal('small');
 	},
 

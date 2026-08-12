@@ -5,3 +5,16 @@ platformio-local-override.ini
 # Generated fresh by scripts/generate_cache_version.py on every build; the
 # device also rewrites this at runtime whenever a file is uploaded/deleted.
 data/.cache-version
+
+# Regenerated fresh by scripts/generate_gzip_assets.py on every build, for
+# index.html and every first-party data/*.js, *.css, and *.html file --
+# derived build artifacts, not source content, so tracking them would just
+# be diff noise and risk drifting from source if anyone forgot to rebuild
+# before committing. The hand-maintained third-party library .gz files below
+# are NOT touched by that script and stay tracked as real committed content.
+data/*.gz
+!data/chart.min.js.gz
+!data/chartjs-annotation.min.js.gz
+!data/gauge.min.js.gz
+!data/jquery.core.min.js.gz
+!data/jquery.knob.min.js.gz

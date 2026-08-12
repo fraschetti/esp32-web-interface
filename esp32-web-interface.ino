@@ -367,35 +367,37 @@ String formatBytes(uint64_t bytes){
 // scripts/generate_cache_version.py before every build (never hand-edited or
 // tracked in git); N is a mutation counter this firmware increments whenever a
 // file is uploaded/deleted/created through /edit, so a runtime file replacement
-// busts caches too, not just a fresh flash. index.html carries this value on
-// every local asset's "?v=" query string (see handleFileRead()'s index.html
-// special case below), which is what lets the server tell browsers to cache
-// these aggressively without risking stale content after a file changes.
+// busts caches too, not just a fresh flash. index.html itself is a plain static
+// file with no version baked into it -- assetloader.js (see handleAssetLoader())
+// carries this value instead, and resolves every data-src/data-href element in
+// index.html to it at load time. Any URL that ends up with a "?v=" argument
+// gets a long-lived Cache-Control header, since the URL itself is what
+// invalidates the cache -- not scoped to index.html's assets specifically.
 const char* CACHE_VERSION_PATH = "/.cache-version";
 const char* CACHE_VERSION_PLACEHOLDER = "__CACHE_VERSION__";
 
-// index.html has 54 occurrences of CACHE_VERSION_PLACEHOLDER (one per local
-// asset URL) -- re-reading the file and substituting all of them on every
-// single request was real, avoidable work. Cached here instead, and only
-// regenerated when bumpCacheVersion() says something actually changed (it
-// invalidates this directly) or on a cache miss in handleFileRead(). Also
-// regenerated once at boot (see setup()) so the first request doesn't pay
-// the miss cost either.
-String indexHtmlCache;
-bool indexHtmlCacheValid = false;
-
-// Best-effort: on failure (SPIFFS not ready yet, missing file), simply
-// leaves indexHtmlCacheValid false rather than erroring -- callers already
-// treat "not cached yet" as the trigger to retry later (handleFileRead()'s
-// on-demand fallback, or just staying uncached until the next real change).
-void regenerateIndexHtmlCache(){
-  File file = SPIFFS.open("/index.html", "r");
-  if(!file) return;
-  String html = file.readString();
+// index.html no longer carries the cache version itself (see handleFileRead()
+// -- it's a plain static file now, gzippable/raw-streamed like everything
+// else, referencing every local asset via data-src/data-href instead of a
+// literal src/href). Every data-src/data-href element in it gets resolved at
+// load time by assetloader.js, which needs the current version -- this
+// serves that file with CACHE_VERSION_PLACEHOLDER substituted in, generated
+// fresh on every request (never written to SPIFFS) since it's small enough
+// that redoing this per request costs nothing, unlike the ~25KB index.html
+// this replaced doing the same trick for (see index.html's own 54-occurrence
+// version of this same substitution, before this existed, if comparing
+// against history).
+void handleAssetLoader(){
+  server.client().setNoDelay(1);
+  File file = SPIFFS.open("/assetloader.js", "r");
+  if(!file) {server.send(404, "text/plain", "FileNotFound"); return;}
+  String content = file.readString();
   file.close();
-  html.replace(CACHE_VERSION_PLACEHOLDER, readCacheVersion());
-  indexHtmlCache = html;
-  indexHtmlCacheValid = true;
+  content.replace(CACHE_VERSION_PLACEHOLDER, readCacheVersion());
+  // Must never be cached -- it's the one file that always has to reflect the
+  // current version, same reasoning as .cache-version itself.
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.send(200, "application/javascript", content);
 }
 
 // Format is "<digits>_v<digits>" -- checks the whole shape, not just "is it present",
@@ -454,10 +456,6 @@ void bumpCacheVersion(){
     f.print(epochPart + "_v" + String(n));
     f.close();
   }
-  // Every caller of bumpCacheVersion() represents a file changing, and the
-  // cached index.html has the version baked into all 54 of its asset URLs --
-  // any file change (not just index.html itself) makes that stale.
-  indexHtmlCacheValid = false;
 }
 
 String getContentType(String filename){
@@ -491,36 +489,11 @@ bool handleFileRead(String path){
   String filename = path.substring(path.lastIndexOf('/') + 1);
   String contentType = getContentType(path);
 
-  // index.html carries a __CACHE_VERSION__ placeholder in its asset URLs rather
-  // than a value baked in at build time, since files can also change at runtime
-  // via /edit -- so it can't be raw-streamed straight from SPIFFS like other
-  // static assets. Loaded whole rather than streamed line-by-line (contrast
-  // esp8266-web-interface, which streams this specifically to avoid one
-  // ~20KB+ heap allocation on its much smaller, more fragmentation-prone
-  // heap): ESP32 has enough headroom that the simpler approach is worth it
-  // here, and it sidesteps a footgun the streamed version has for free --
-  // it'd silently stop finding the placeholder if it were ever split across
-  // a line break, since that version only searches one line at a time.
-  // See regenerateIndexHtmlCache()/indexHtmlCacheValid -- the substituted
-  // result is cached rather than redone on every request.
-  if(filename == "index.html"){
-    if(!indexHtmlCacheValid) regenerateIndexHtmlCache();
-    if(!indexHtmlCacheValid) return false;
-
-    // Chunked rather than a single length-explicit send() -- see the matching
-    // fix/explanation in handleCommand() above. Lower-frequency exposure here
-    // (once per page load, not every poll), but the same Content-Length vs.
-    // chunked framing risk applies to any response, not just this one.
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, contentType, "");
-    for (size_t offset = 0; offset < indexHtmlCache.length(); offset += CHUNKED_SEND_BATCH_SIZE)
-    {
-      server.sendContent(indexHtmlCache.substring(offset, offset + CHUNKED_SEND_BATCH_SIZE));
-    }
-    server.sendContent("");
-    return true;
-  }
-
+  // index.html used to carry a __CACHE_VERSION__ placeholder in its asset URLs
+  // and need per-request read+substitute (see assetloader.js and
+  // handleAssetLoader() for where that moved to) -- now it's a plain static
+  // file like everything else, served through the same path as any other
+  // asset below, including the pre-gzipped .gz sibling.
   String pathWithGz = path + ".gz";
   if(SPIFFS.exists(pathWithGz) || SPIFFS.exists(path)){
     if(SPIFFS.exists(pathWithGz))
@@ -540,6 +513,24 @@ bool handleFileRead(String path){
     file.close();
     return true;
   }
+
+  // subscription.js only exists once a user has actually subscribed to a
+  // Parameter Database set -- see index.js's "var subscription;" (every
+  // consumer already treats undefined the same as a loaded-but-empty file,
+  // so this is safe at the JS level) and wherever the /edit upload/delete
+  // path creates/removes it. Absent is the normal, expected state for most
+  // installs, not an error -- without this, every single page load wastes a
+  // request on a 404 for a file that's supposed to be missing. Cached the
+  // same as a real asset once the request carries "?v=" (from index.html's
+  // own cache-version-bearing URL), so that cost is paid at most once per
+  // cache-version, not once per load.
+  if(filename == "subscription.js"){
+    if(server.hasArg("v"))
+      server.sendHeader("Cache-Control", "public, max-age=31536000, immutable");
+    server.send(200, "application/javascript", "");
+    return true;
+  }
+
   //try download from the sdcard
   if (haveSDCard) {
     DBG_OUTPUT_PORT.print("handleFileRead Trying SD Card: ");
@@ -557,6 +548,24 @@ bool handleFileRead(String path){
   return false;
 }
 
+// Removes a stale .gz sibling after `path`'s uncompressed content changes or
+// is deleted, so handleFileRead()'s .gz-preferring lookup (SPIFFS.exists(gz)
+// || SPIFFS.exists(plain)) can't keep serving mismatched compressed content,
+// or keep "deleting" a file only for its .gz copy to still be served. Falls
+// back to serving the fresh uncompressed file (or nothing, if deleted) until
+// a matching .gz is provided again -- e.g. the next full build+upload of the
+// data/ filesystem image. Skipped when `path` itself already ends in ".gz",
+// so uploading a real .gz directly doesn't cascade into looking for a
+// nonsensical ".gz.gz".
+void removeStaleGz(String path){
+  if(path.endsWith(".gz")) return;
+  String gzPath = path + ".gz";
+  if(SPIFFS.exists(gzPath)){
+    SPIFFS.remove(gzPath);
+    //DBG_OUTPUT_PORT.println("removeStaleGz: removed stale " + gzPath);
+  }
+}
+
 void handleFileUpload(){
   if(server.uri() != "/edit") return;
   HTTPUpload& upload = server.upload();
@@ -572,7 +581,9 @@ void handleFileUpload(){
       fsUploadFile.write(upload.buf, upload.currentSize);
   } else if(upload.status == UPLOAD_FILE_END){
     if(fsUploadFile){
+      String path = String(fsUploadFile.name());
       fsUploadFile.close();
+      removeStaleGz(path);
       bumpCacheVersion();
     }
     //DBG_OUTPUT_PORT.print("handleFileUpload Size: "); DBG_OUTPUT_PORT.println(upload.totalSize);
@@ -593,6 +604,7 @@ void handleFileDelete(){
   if(!SPIFFS.exists(path))
     return server.send(404, "text/plain", "FileNotFound");
   SPIFFS.remove(path);
+  removeStaleGz(path);
   bumpCacheVersion();
   server.send(200, "text/plain", "");
   path = String();
@@ -612,6 +624,12 @@ void handleFileCreate(){
     file.close();
   else
     return server.send(500, "text/plain", "CREATE FAILED");
+  // Cleans up an orphaned .gz left over from before this existed, or from a
+  // file of the same name having been deleted and recreated -- unlikely in
+  // practice since SPIFFS.exists(path) above already guards against
+  // recreating an existing file, but a stale .gz can still be around if
+  // only the plain file was ever removed.
+  removeStaleGz(path);
   bumpCacheVersion();
   server.send(200, "text/plain", "");
   path = String();
@@ -1239,6 +1257,8 @@ void setup(void){
   ArduinoOTA.begin();
   //list directory
   server.on("/list", HTTP_GET, handleFileList);
+  //cache-version-resolving script index.html's data-src/data-href elements load
+  server.on("/assetloader.js", HTTP_GET, handleAssetLoader);
 
   server.on("/rtc/now", HTTP_GET, handleRTCNow);
   server.on("/rtc/set", HTTP_POST, handleRTCSet);
@@ -1271,11 +1291,6 @@ void setup(void){
       server.send(404, "text/plain", "FileNotFound");
     }
   });
-
-  // Best-effort: primes the index.html cache so the first request doesn't
-  // pay the miss cost either. If this fails for any reason, handleFileRead()
-  // just regenerates it on-demand on the first request instead.
-  regenerateIndexHtmlCache();
 
   server.begin();
 

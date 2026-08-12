@@ -430,9 +430,9 @@ var inverter = {
 		if (index < keys.length)
 		{
 			var key = keys[index];
-			modal.appendToModal('large', "Setting " + key + " to " + params[key] + "<br>");
+			modal.appendToModal('large', "Setting " + modal.escapeHtml(key) + " to " + modal.escapeHtml(params[key]) + "<br>");
 			inverter.sendCmd("set " + key + " " + params[key], function(reply) {
-				modal.appendToModal('large', reply + "<br>");
+				modal.appendToModal('large', modal.escapeHtml(reply) + "<br>");
 				// auto-scroll text in modal as it is added
 				modal.largeModalScrollToBottom();
 				inverter.setParam(params, index + 1);
