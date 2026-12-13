@@ -44,8 +44,9 @@ env.Append(CPPDEFINES=[("WEB_REPO", env.StringifyMacro(repo))])
 # matching <prefix>_<ver>-ota.bin and avoid flashing the wrong board's image.
 # Named by chip architecture (matches the /settings `arch` field). The UI
 # aliases the older esp32_wemos / esp32_t2can names to these.
+# A board the release images don't fit sets custom_ota_target in its env.
 pioenv = env["PIOENV"]
-target = "esp32s3" if "t2can" in pioenv else "esp32"
+target = env.GetProjectOption("custom_ota_target", "esp32s3" if "t2can" in pioenv else "esp32")
 env.Append(CPPDEFINES=[("WEB_OTA_TARGET", env.StringifyMacro(target))])
 
 print("WEB_VERSION:", ver, "| WEB_REPO:", repo, "| WEB_OTA_TARGET:", target)

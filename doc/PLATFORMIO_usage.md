@@ -16,7 +16,7 @@ All commands below are run from the project root (the directory containing `plat
 Select an environment with `-e` / `--environment` (default is `esp32_wemos`), and a target with `-t` / `--target` (no target = build the firmware). List everything with `pio run --list-targets`.
 
 Two pre-scripts run automatically on every build, so there are **no manual steps** to remember:
-- `version.py` injects `WEB_VERSION` (from `git describe`), `WEB_REPO` (the repo's origin URL), and `WEB_OTA_TARGET` (the env name, e.g. `esp32_wemos`).
+- `version.py` injects `WEB_VERSION` (from `git describe`), `WEB_REPO` (the repo's origin URL), and `WEB_OTA_TARGET` (the release image prefix for this board, `esp32` or `esp32s3`; an env for a board those images don't fit sets its own with `custom_ota_target = <name>`).
 - `gzip_assets.py` regenerates the `data/*.gz` files the device serves whenever a source changes — you never gzip by hand.
 
 # Building the firmware

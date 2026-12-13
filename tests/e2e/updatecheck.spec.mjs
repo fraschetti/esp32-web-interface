@@ -84,6 +84,28 @@ test.describe('Update availability badge', () => {
     await expect(page.locator('#update')).toContainText('esp32s3_v99.1-ota.bin (this board)');
   });
 
+  test('a board no release image fits is told so, and warned before installing one', async ({ page, mock }) => {
+    await fetch(mock.url + '/__test/otainfo', { method: 'POST', body: JSON.stringify({ target: 'stamps3a' }) });
+    await fulfillLatest(page, { tag_name: 'v99.1' });
+    await page.route(/api\.github\.com\/repos\/[^/]+\/[^/]+\/releases$/, route =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([
+        { tag_name: 'v99.1', assets: [
+          { name: 'esp32_v99.1-ota.bin', browser_download_url: 'http://example.invalid/esp32-ota.bin' },
+          { name: 'esp32s3_v99.1-ota.bin', browser_download_url: 'http://example.invalid/esp32s3-ota.bin' },
+        ] },
+      ]) }));
+    await openApp(page, mock);
+    await page.locator('#update-badge span').click();
+    const assetSel = page.locator('#update select').nth(1);
+    await expect(assetSel).toBeVisible();
+    await expect(page.locator('#update')).toContainText('No image matches this board (stamps3a)');
+    await expect(page.locator('#update')).not.toContainText('(this board)');
+    await assetSel.selectOption('http://example.invalid/esp32s3-ota.bin');
+    const asked = page.waitForEvent('dialog').then(async d => { const m = d.message(); await d.dismiss(); return m; });
+    await page.locator('button', { hasText: 'Download & install' }).click();
+    expect(await asked).toContain('not built for this board (stamps3a)');
+  });
+
   test('a non-version tag from the API is discarded (XSS guard)', async ({ page, mock }) => {
     await fulfillLatest(page, { tag_name: '<img src=x onerror=alert(1)> v99.9' });
     await openApp(page, mock);
