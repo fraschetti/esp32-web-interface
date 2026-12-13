@@ -143,10 +143,13 @@ test.describe('Parameters tab', () => {
     const star = page.locator('#params tr', { hasText: 'fweak' }).locator('td').first();
     await star.click();
     await expect(star).toHaveText('★');
-    // showFavoritesOnly defaults to on, so starring immediately filters the table
+    // Starring doesn't filter by itself: the next favourite is still in view
+    await expect(page.locator('#params tr', { hasText: 'udcmin' })).toBeVisible();
+    // ...the favourites-only toggle does
+    await page.locator('.toggle-row', { hasText: '★ Favorites only' }).locator('.slider').click();
     await expect(page.locator('#params tr', { hasText: 'fweak' })).toBeVisible();
     await expect(page.locator('#params tr', { hasText: 'udcmin' })).toHaveCount(0);
-    // ...and the favourites-only toggle brings the full list back
+    // ...and toggling it again brings the full list back
     await page.locator('.toggle-row', { hasText: '★ Favorites only' }).locator('.slider').click();
     await expect(page.locator('#params tr', { hasText: 'udcmin' })).toBeVisible();
     // Favourites were persisted to the device

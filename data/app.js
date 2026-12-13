@@ -370,7 +370,7 @@ const initialState = {
   refreshRate: 3000, // -1 = off, else ms interval
   paramFavorites: [],
   spotFavorites: [],
-  showFavoritesOnly: true,
+  showFavoritesOnly: false, // SET_FAVORITES turns it on when the device has saved favourites
   fileList: [],
   categoryVisible: {},
   fetching: false,
@@ -554,8 +554,13 @@ function reducer(state, action) {
       api.saveFavorites(state.paramFavorites, sf);
       return { ...state, spotFavorites: sf };
     }
-    case 'SET_FAVORITES':
-      return { ...state, paramFavorites: action.payload.params, spotFavorites: action.payload.spots };
+    case 'SET_FAVORITES': {
+      // Once, at boot. Start filtered only if there's a saved list to show:
+      // otherwise the first star hides everything else you were about to star
+      const { params, spots } = action.payload;
+      return { ...state, paramFavorites: params, spotFavorites: spots,
+        showFavoritesOnly: (params || []).length > 0 || (spots || []).length > 0 };
+    }
     case 'TOGGLE_FAVORITES_ONLY':
       return { ...state, showFavoritesOnly: !state.showFavoritesOnly };
     case 'TOGGLE_RIGHT_PANEL':

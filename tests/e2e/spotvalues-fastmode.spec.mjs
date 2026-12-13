@@ -1,6 +1,26 @@
 import { test, expect, openApp, gotoTab } from './fixtures.mjs';
 
 const row = (page, name) => page.locator('#spotValues tbody tr', { has: page.locator('.sv-name', { hasText: name }) });
+const favOnly = (page) => page.locator('#spotvalues .toggle-row', { hasText: '★ Favorites only' });
+
+test('starring a spot value does not turn on Favorites only', async ({ page, mock }) => {
+  await openApp(page, mock);
+  await gotoTab(page, 'Spot Values');
+  await expect(favOnly(page).locator('input')).not.toBeChecked();
+  await row(page, 'udc').getByRole('button', { name: '☆' }).click();
+  await expect(row(page, 'udc').getByRole('button', { name: '★' })).toBeVisible();
+  await expect(favOnly(page).locator('input')).not.toBeChecked();
+  await expect(row(page, 'tmphs')).toBeVisible();
+});
+
+test('a device with saved favourites opens filtered to them', async ({ page, mock }) => {
+  await mock.putFile('favorites.json', { p: [], s: ['udc'] });
+  await openApp(page, mock);
+  await gotoTab(page, 'Spot Values');
+  await expect(favOnly(page).locator('input')).toBeChecked();
+  await expect(page.locator('#spotValues tbody tr')).toHaveCount(1);
+  await expect(row(page, 'udc')).toBeVisible();
+});
 
 test("favouriting serial doesn't stop the other favourites updating", async ({ page, mock }) => {
   // 'serial' is in every json reply but isn't a parameter: 'get serial' prints
