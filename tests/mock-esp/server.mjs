@@ -127,6 +127,10 @@ function freshMqttStatus() {
   return { connected: false, state: 'disconnected', last_error: '', publish_count: 0, connect_count: 0, last_publish_age: null, unknown: [] };
 }
 
+// libopeninv's PrintParamsJson appends the STM32's device ID by hand after the
+// last value: no id, and 'get'/'stream'/'set' don't know the name
+const SERIAL_ENTRY = { unit: '', value: '1A2B3C4D', isparam: false };
+
 export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
   let inverter = freshInverterState();
   let files = new Map(); // SPIFFS stand-in: name (no leading '/') -> Buffer
@@ -175,7 +179,7 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
     const args = rest.join(' ');
     switch (verb) {
       case 'json':
-        return JSON.stringify(allValues());
+        return JSON.stringify({ ...allValues(), serial: SERIAL_ENTRY });
       case 'set': {
         const sp = args.indexOf(' ');
         if (sp < 0) return 'Usage: set name value';

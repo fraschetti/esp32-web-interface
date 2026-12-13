@@ -1618,8 +1618,14 @@ const SpotValues = () => {
 
   // The inverter's UART terminal truncates commands at 128 chars — when the
   // favourites no longer fit a single 'get', skip fast mode and keep normal
-  // json polling (CAN mode allows long commands)
-  const fastCmdLen = 4 + (state.spotFavorites || []).join(',').length;
+  // json polling (CAN mode allows long commands). 'get' can't resolve entries
+  // without an id (serial), and its error line would void the whole batch, so
+  // they're left out; virtual values have no id but the ESP serves them
+  const fastNames = (state.spotFavorites || []).filter(n => {
+    const v = state.spotValues[n];
+    return v && (v.id !== undefined || v.virtual);
+  });
+  const fastCmdLen = 4 + fastNames.join(',').length;
   const fastModeOk = state.canMode || fastCmdLen <= 128;
 
   // High-perf fetch loop when in favorites-only mode
@@ -1629,7 +1635,7 @@ const SpotValues = () => {
       setFastVals({});
       return;
     }
-    const names = state.spotFavorites.slice(); // freeze this loop's list
+    const names = fastNames; // this render's list, frozen for the loop
     if (names.length === 0) return;
 
     dispatch({ type: 'SET_LOGGING', payload: true });
